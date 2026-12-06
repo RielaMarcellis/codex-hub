@@ -1151,6 +1151,11 @@
       overflow-wrap: anywhere;
     }
 
+    .msg-text.md {
+      white-space: normal;
+      line-height: 1.62;
+    }
+
     .msg-prompt .msg-text {
       padding-left: 10px;
       border-left: 2px solid var(--ch-line-strong);
@@ -1158,14 +1163,147 @@
     }
 
     .msg-text code {
-      padding: 0.5px 4px;
+      padding: 1px 4.5px;
       border-radius: var(--r-xs);
       background: var(--ch-hover);
-      font-size: 0.9em;
+      font-family: var(--font-code);
+      font-size: 0.88em;
     }
 
+    .md > :first-child { margin-top: 0; }
+    .md > :last-child { margin-bottom: 0; }
+
+    .md-p { margin: 0 0 8px; }
+    .md-p:last-child { margin-bottom: 0; }
+
+    .md-h {
+      margin: 13px 0 6px;
+      font-weight: 600;
+      line-height: 1.38;
+      color: var(--ch-fg);
+      letter-spacing: -0.01em;
+    }
+    .md-h1 { font-size: 15px; padding-bottom: 4px; border-bottom: 1px solid var(--ch-line); }
+    .md-h2 { font-size: 13.5px; padding-bottom: 3px; border-bottom: 1px solid var(--ch-line); }
+    .md-h3 { font-size: 13px; }
+    .md-h4, .md-h5, .md-h6 { font-size: 12.5px; color: var(--ch-fg-2); }
+
+    .md-list {
+      margin: 0 0 8px;
+      padding-left: 18px;
+    }
+    .md-list li { margin: 3px 0; }
+    .md-list li > .md-list { margin: 3px 0 2px; }
+    .md-task { list-style: none; margin-left: -14px; }
+    .md-task-box {
+      display: inline-block;
+      width: 12px;
+      margin-right: 4px;
+      font-family: var(--font-code);
+      color: var(--ch-muted);
+    }
+    .md-task-box.is-done { color: var(--ch-ok); }
+
+    .md-quote {
+      margin: 8px 0;
+      padding: 4px 10px;
+      border-left: 2.5px solid color-mix(in srgb, var(--ch-accent) 55%, var(--ch-line-strong));
+      background: var(--ch-well);
+      border-radius: 0 var(--r-xs) var(--r-xs) 0;
+      color: var(--ch-fg-2);
+    }
+
+    .md-hr {
+      border: 0;
+      border-top: 1px solid var(--ch-line);
+      margin: 10px 0;
+    }
+
+    .md-codeblock {
+      margin: 8px 0;
+      border: 1px solid var(--ch-line);
+      border-radius: var(--r-sm);
+      background: var(--ch-code-bg);
+      overflow: hidden;
+    }
+
+    .md-code-hdr {
+      padding: 3px 9px;
+      border-bottom: 1px solid var(--ch-line);
+      background: var(--ch-well);
+      font-family: var(--font-code);
+      font-size: 10.5px;
+      color: var(--ch-faint);
+      user-select: none;
+    }
+
+    .md-pre {
+      margin: 0;
+      padding: 8px 10px;
+      overflow-x: auto;
+      font-family: var(--font-code);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--ch-fg);
+      white-space: pre;
+    }
+
+    .md-pre code {
+      padding: 0;
+      background: transparent;
+      border-radius: 0;
+      font-size: inherit;
+    }
+
+    .md-table-wrap {
+      margin: 8px 0;
+      overflow-x: auto;
+      border: 1px solid var(--ch-line);
+      border-radius: var(--r-sm);
+      background: var(--ch-surface);
+    }
+
+    .md-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      line-height: 1.52;
+    }
+
+    .md-table th,
+    .md-table td {
+      padding: 6px 9px;
+      border-bottom: 1px solid var(--ch-line);
+      border-right: 1px solid var(--ch-line);
+      vertical-align: top;
+      text-align: left;
+      overflow-wrap: break-word;
+    }
+
+    .md-table th:last-child,
+    .md-table td:last-child { border-right: 0; }
+    .md-table tbody tr:last-child td { border-bottom: 0; }
+
+    .md-table thead th {
+      background: var(--ch-well);
+      font-weight: 600;
+      color: var(--ch-fg);
+      white-space: nowrap;
+    }
+
+    .md-table tbody tr:hover td { background: var(--ch-hover); }
+
+    .md-link {
+      color: var(--ch-accent);
+      text-decoration: none;
+    }
+    .md-link:hover { text-decoration: underline; }
+
+    .md strong { font-weight: 600; color: var(--ch-fg); }
+    .md del { color: var(--ch-muted); }
+
     .msg-text.is-clamped {
-      max-height: 8.25em;
+      max-height: 8.5em;
       overflow: hidden;
       -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent 100%);
       mask-image: linear-gradient(to bottom, #000 55%, transparent 100%);
@@ -1927,9 +2065,304 @@
         return '<svg class="i' + (extraCls ? ' ' + extraCls : '') + '" aria-hidden="true" focusable="false"><use href="#i-' + name + '"></use></svg>';
       }
 
-      // 先整体转义，再把反引号片段包成 <code>；被包裹的内容已是转义后的文本
+      // 零依赖、XSS-safe GFM Markdown 渲染器（先剥离行内代码并全量 HTML 转义，再按块/行内语法生成结构）
+      function isSafeHttpLink(raw) {
+        if (typeof raw !== 'string') return false;
+        try {
+          var u = new URL(raw.trim());
+          return u.protocol === 'https:' || u.protocol === 'http:';
+        } catch (_) {
+          return false;
+        }
+      }
+
       function renderInline(text) {
-        return escHtml(text).replace(/`([^`\n]{1,200})`/g, '<code>$1</code>');
+        var raw = String(text == null ? '' : text);
+        if (!raw) return '';
+        var tokens = [];
+        var sentinel = '\uE000';
+        var stash = function (html) {
+          var idx = tokens.length;
+          tokens.push(html);
+          return sentinel + idx + sentinel;
+        };
+
+        // 1. 先提取行内代码（支持单反引号与双反引号），避免内部 ** / [] / * 被误解析
+        var work = raw.replace(/``([^`\n](?:[^`\n]|`[^`\n])*?)``|`([^`\n]+)`/g, function (_m, dbl, sgl) {
+          var codeText = dbl != null ? dbl : sgl;
+          return stash('<code>' + escHtml(codeText) + '</code>');
+        });
+
+        // 2. 提取安全 Markdown 链接 [label](https://...)
+        work = work.replace(/\[([^\]\n]{1,240})\]\(([^)\s\n]{1,1024})\)/g, function (full, label, href) {
+          if (!isSafeHttpLink(href)) return full;
+          return stash(
+            '<a class="md-link" href="' + escAttr(href.trim()) + '" target="_blank" rel="noopener noreferrer">' +
+              renderInlineNoLinks(label) +
+            '</a>'
+          );
+        });
+
+        // 3. 其余文本整体 HTML 转义，杜绝任何原始 HTML 注入
+        var out = escHtml(work);
+
+        // 4. 粗斜体、粗体、斜体（仅限 *，不破坏 snake_case 标识符）、删除线
+        out = out.replace(/\*\*\*([^*\n]+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+        out = out.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+        out = out.replace(/(^|[^*\\])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?!\*)/g, '$1<em>$2</em>');
+        out = out.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+
+        // 5. 还原已转义的 code / link 片段
+        return out.replace(/\uE000(\d+)\uE000/g, function (_m, n) {
+          return tokens[Number(n)] || '';
+        });
+      }
+
+      function renderInlineNoLinks(text) {
+        var out = escHtml(String(text == null ? '' : text));
+        out = out.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+        out = out.replace(/(^|[^*\\])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?!\*)/g, '$1<em>$2</em>');
+        out = out.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+        return out;
+      }
+
+      function splitTableRow(line) {
+        var s = String(line || '').trim();
+        if (s.charAt(0) === '|') s = s.slice(1);
+        if (s.charAt(s.length - 1) === '|' && s.charAt(s.length - 2) !== '\\') s = s.slice(0, -1);
+        var cells = [];
+        var cur = '';
+        var inCode = false;
+        for (var i = 0; i < s.length; i++) {
+          var ch = s.charAt(i);
+          if (ch === '\\' && !inCode && i + 1 < s.length && s.charAt(i + 1) === '|') {
+            cur += '|';
+            i++;
+            continue;
+          }
+          if (ch === '`') {
+            inCode = !inCode;
+            cur += ch;
+            continue;
+          }
+          if (ch === '|' && !inCode) {
+            cells.push(cur.trim());
+            cur = '';
+            continue;
+          }
+          cur += ch;
+        }
+        cells.push(cur.trim());
+        return cells;
+      }
+
+      function isTableSeparatorLine(line) {
+        var trimmed = String(line || '').trim();
+        if (!trimmed || trimmed.indexOf('-') === -1) return false;
+        var cells = splitTableRow(trimmed);
+        if (cells.length === 0) return false;
+        for (var i = 0; i < cells.length; i++) {
+          if (!/^:?-{2,}:?$/.test(cells[i])) return false;
+        }
+        return true;
+      }
+
+      function parseTableAlignments(sepLine) {
+        return splitTableRow(sepLine).map(function (cell) {
+          var left = cell.charAt(0) === ':';
+          var right = cell.charAt(cell.length - 1) === ':';
+          if (left && right) return 'center';
+          if (right) return 'right';
+          return 'left';
+        });
+      }
+
+      function renderMarkdown(rawText, depth) {
+        var lvl = depth || 0;
+        var text = String(rawText == null ? '' : rawText).replace(/\r\n?/g, '\n');
+        if (!text.trim()) return '';
+        var lines = text.split('\n');
+        var out = [];
+        var i = 0;
+
+        var isBlockStarter = function (idx) {
+          if (idx >= lines.length) return true;
+          var ln = lines[idx];
+          if (!ln.trim()) return true;
+          if (/^\s{0,3}(`{3,}|~{3,})/.test(ln)) return true;
+          if (/^\s{0,3}#{1,6}\s+/.test(ln)) return true;
+          if (/^\s{0,3}(?:---+|\*\*\*+|___+)\s*$/.test(ln)) return true;
+          if (/^\s{0,3}>\s?/.test(ln)) return true;
+          if (/^\s{0,3}(?:[-*+]\s+|\d{1,3}\.\s+)/.test(ln)) return true;
+          if (ln.indexOf('|') !== -1 && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) return true;
+          return false;
+        };
+
+        while (i < lines.length) {
+          var line = lines[i];
+          if (!line.trim()) {
+            i++;
+            continue;
+          }
+
+          // 1. Fenced code block (``` or ~~~)
+          var fenceMatch = /^\s{0,3}(`{3,}|~{3,})\s*([a-zA-Z0-9_.+-]*)/.exec(line);
+          if (fenceMatch) {
+            var fenceChar = fenceMatch[1].charAt(0);
+            var fenceLen = fenceMatch[1].length;
+            var lang = fenceMatch[2] || '';
+            var codeLines = [];
+            i++;
+            var closeRe = new RegExp('^\\s{0,3}' + fenceChar + '{' + fenceLen + ',}\\s*$');
+            while (i < lines.length && !closeRe.test(lines[i])) {
+              codeLines.push(lines[i]);
+              i++;
+            }
+            if (i < lines.length) i++;
+            out.push(
+              '<div class="md-codeblock">' +
+                (lang ? '<div class="md-code-hdr">' + escHtml(lang) + '</div>' : '') +
+                '<pre class="md-pre scroller"><code>' + escHtml(codeLines.join('\n')) + '</code></pre>' +
+              '</div>'
+            );
+            continue;
+          }
+
+          // 2. Horizontal rule
+          if (/^\s{0,3}(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+            out.push('<hr class="md-hr" />');
+            i++;
+            continue;
+          }
+
+          // 3. ATX Heading (# ~ ######)
+          var hMatch = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+          if (hMatch) {
+            var hLevel = hMatch[1].length;
+            out.push('<h' + hLevel + ' class="md-h md-h' + hLevel + '">' + renderInline(hMatch[2]) + '</h' + hLevel + '>');
+            i++;
+            continue;
+          }
+
+          // 4. GFM Pipe Table
+          if (line.indexOf('|') !== -1 && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+            var headerCells = splitTableRow(line);
+            var aligns = parseTableAlignments(lines[i + 1]);
+            i += 2;
+            var bodyRows = [];
+            while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') !== -1) {
+              bodyRows.push(splitTableRow(lines[i]));
+              i++;
+            }
+            var thHtml = headerCells.map(function (cell, ci) {
+              var al = aligns[ci] && aligns[ci] !== 'left' ? ' style="text-align:' + aligns[ci] + '"' : '';
+              return '<th' + al + '>' + renderInline(cell) + '</th>';
+            }).join('');
+            var tbHtml = bodyRows.map(function (row) {
+              var cols = Math.max(headerCells.length, row.length);
+              var tds = '';
+              for (var ci = 0; ci < cols; ci++) {
+                var al = aligns[ci] && aligns[ci] !== 'left' ? ' style="text-align:' + aligns[ci] + '"' : '';
+                tds += '<td' + al + '>' + renderInline(row[ci] || '') + '</td>';
+              }
+              return '<tr>' + tds + '</tr>';
+            }).join('');
+            out.push(
+              '<div class="md-table-wrap scroller">' +
+                '<table class="md-table"><thead><tr>' + thHtml + '</tr></thead><tbody>' + tbHtml + '</tbody></table>' +
+              '</div>'
+            );
+            continue;
+          }
+
+          // 5. Blockquote (> ...)
+          if (/^\s{0,3}>\s?/.test(line)) {
+            var qLines = [];
+            while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+              qLines.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+              i++;
+            }
+            var qBody = lvl < 3 ? renderMarkdown(qLines.join('\n'), lvl + 1) : '<p class="md-p">' + renderInline(qLines.join(' ')) + '</p>';
+            out.push('<blockquote class="md-quote">' + qBody + '</blockquote>');
+            continue;
+          }
+
+          // 6. Unordered / Ordered List (with basic nested indentation & task list)
+          var listMatch = /^(\s*)(?:([-*+])|(\d{1,3})\.)\s+(.*)$/.exec(line);
+          if (listMatch) {
+            var ordered = Boolean(listMatch[3]);
+            var tag = ordered ? 'ol' : 'ul';
+            var startAttr = ordered && Number(listMatch[3]) > 1 ? ' start="' + Number(listMatch[3]) + '"' : '';
+            var baseIndent = listMatch[1].length;
+            var itemsHtml = [];
+
+            while (i < lines.length) {
+              var curLine = lines[i];
+              var m = /^(\s*)(?:([-*+])|(\d{1,3})\.)\s+(.*)$/.exec(curLine);
+              if (!m) break;
+              var curIndent = m[1].length;
+              var curOrdered = Boolean(m[3]);
+              if (curIndent < baseIndent) break;
+              if (curIndent === baseIndent && curOrdered !== ordered) break;
+
+              var itemText = m[4];
+              var nestedLines = [];
+              i++;
+              while (i < lines.length) {
+                var nextLn = lines[i];
+                if (!nextLn.trim()) break;
+                var nextListM = /^(\s*)(?:([-*+])|(\d{1,3})\.)\s+(.*)$/.exec(nextLn);
+                if (nextListM) {
+                  if (nextListM[1].length > curIndent) {
+                    nestedLines.push(nextLn.slice(Math.min(nextListM[1].length, curIndent + 2)));
+                    i++;
+                    continue;
+                  }
+                  break;
+                }
+                if (/^\s{2,}/.test(nextLn) && !/^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>\s?)/.test(nextLn)) {
+                  itemText += '\n' + nextLn.trim();
+                  i++;
+                  continue;
+                }
+                break;
+              }
+
+              var taskM = /^\[( |x|X)\]\s+(.*)$/.exec(itemText);
+              var liCls = '';
+              var liBody = '';
+              if (taskM) {
+                var done = taskM[1].toLowerCase() === 'x';
+                liCls = ' class="md-task"';
+                liBody = '<span class="md-task-box' + (done ? ' is-done' : '') + '">' + (done ? '☑' : '☐') + '</span>' +
+                  taskM[2].split('\n').map(renderInline).join('<br />');
+              } else {
+                liBody = itemText.split('\n').map(renderInline).join('<br />');
+              }
+              if (nestedLines.length > 0 && lvl < 3) {
+                liBody += renderMarkdown(nestedLines.join('\n'), lvl + 1);
+              }
+              itemsHtml.push('<li' + liCls + '>' + liBody + '</li>');
+            }
+
+            out.push('<' + tag + ' class="md-list"' + startAttr + '>' + itemsHtml.join('') + '</' + tag + '>');
+            continue;
+          }
+
+          // 7. Paragraph
+          var pLines = [];
+          while (i < lines.length && !isBlockStarter(i)) {
+            pLines.push(lines[i]);
+            i++;
+          }
+          if (pLines.length === 0) {
+            pLines.push(lines[i]);
+            i++;
+          }
+          out.push('<p class="md-p">' + pLines.map(renderInline).join('<br />') + '</p>');
+        }
+
+        return out.join('');
       }
 
       var DOT_SEP = '<span class="dotsep" aria-hidden="true">·</span>';
@@ -2775,11 +3208,14 @@
         }
 
         var promptCls = 'msg-text' +
-          (isLongPrompt && !promptExpanded ? ' is-clamped' : '') +
-          (promptText ? '' : ' is-empty');
-        var replyCls = 'msg-text' + (replyText ? '' : ' is-empty');
+          (promptText ? ' md' : ' is-empty') +
+          (isLongPrompt && !promptExpanded ? ' is-clamped' : '');
+        var replyCls = 'msg-text' + (replyText ? ' md' : ' is-empty');
+        var promptBody = promptText
+          ? renderMarkdown(promptText)
+          : escHtml('（无派发文本记录）');
         var replyBody = replyText
-          ? renderInline(replyText)
+          ? renderMarkdown(replyText)
           : escHtml(turn.exitCode == null ? '等待 Codex 完成响应…' : '（无最终输出文本）');
 
         return (
@@ -2799,11 +3235,11 @@
                     ? '<button type="button" class="msg-toggle" data-toggle-prompt="' + escAttr(turnKey) + '">' + (promptExpanded ? '收起' : '展开全文') + '</button>'
                     : '') +
                 '</div>' +
-                '<pre class="' + promptCls + '">' + (promptText ? renderInline(promptText) : '（无派发文本记录）') + '</pre>' +
+                '<div class="' + promptCls + '">' + promptBody + '</div>' +
               '</div>' +
               '<div class="msg msg-reply">' +
                 '<div class="msg-label"><span>Codex 回复</span></div>' +
-                '<pre class="' + replyCls + '">' + replyBody + '</pre>' +
+                '<div class="' + replyCls + '">' + replyBody + '</div>' +
               '</div>' +
               usageHtml +
               filesHtml +
