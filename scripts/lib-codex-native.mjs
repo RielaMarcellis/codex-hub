@@ -1,0 +1,5836 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { performance } from 'node:perf_hooks';
+import { StringDecoder } from 'node:string_decoder';
+
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = await import('node:sqlite'));
+} catch {
+  DatabaseSync = null;
+}
+
+export const DATA_DIR =
+  typeof process.env.CODEX_HUB_DATA_DIR === 'string' && process.env.CODEX_HUB_DATA_DIR.trim()
+    ? path.resolve(process.env.CODEX_HUB_DATA_DIR.trim())
+    : path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'codex-hub');
+export const BINDINGS_DIR = path.join(DATA_DIR, 'bindings');
+export const LOCKS_DIR = path.join(BINDINGS_DIR, '.locks');
+export const TOMBSTONES_DIR = path.join(BINDINGS_DIR, '.tombstones');
+export const CODEX_HOME = process.env.CODEX_HOME
+  ? path.resolve(process.env.CODEX_HOME)
+  : path.join(os.homedir(), '.codex');
+
+export const SESSION_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
+
+export const ALLOWED_SANDBOXES = new Set([
+  'read-only',
+  'workspace-write',
+  'danger-full-access',
+]);
+export const ALLOWED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+export const ALLOWED_LIST_SCOPES = new Set(['all', 'current']);
+export const MIN_TIMEOUT_MS = 5_000;
+export const DEFAULT_TIMEOUT_MS = 1_200_000;
+export const MAX_TIMEOUT_MS = 1_200_000;
+export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
+
+const EXCLUDED_WALK_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  '.next',
+  'target',
+  '__pycache__',
+  '.venv',
+]);
+
+const MAX_WALK_FILES = 5000;
+const MAX_HASH_BYTES = 5 * 1024 * 1024;
+const MAX_PREVIEW_BYTES = 64 * 1024;
+const MAX_ROLLOUT_READ_BYTES = 32 * 1024 * 1024;
+const ROLLOUT_TRUNCATED_TAIL_BYTES = 4 * 1024 * 1024;
+const MAX_ROLLOUT_MSG_CHARS = 16000;
+const MAX_JSONL_LINE_CHARS = 4 * 1024 * 1024;
+const MAX_STDERR_CHARS = 32768;
+const MAX_SHIM_BYTES = 16 * 1024;
+const KILL_GRACE_MS = 3000;
+const LEASE_GRACE_MS = 60_000;
+const SQLITE_RETRY_DELAYS_MS = [25, 60, 120];
+const MAX_ROLLOUT_CACHE_ENTRIES = 32;
+const ENV_STATUS_CACHE_TTL_MS = 5000;
+const OAUTH_LOGIN_TIMEOUT_MS = 300_000;
+const MAX_CONFIG_TOML_BYTES = 512 * 1024;
+const CONFIG_MODEL_RE = /^[a-zA-Z0-9._:-]{1,80}$/;
+
+const INJECTED_USER_PREFIXES = [
+  '# AGENTS.md',
+  '<environment_context>',
+  '<permissions',
+  '<external_codex_apps',
+  '<app-context>',
+  '<INSTRUCTIONS>',
+  '<collaboration_mode>',
+  '<developer_instructions>',
+  '<turn_aborted>',
+];
+
+let cachedResolvedBinary = null;
+let cachedEnvCodexBin = undefined;
+const lastKnownGoodNativeByPath = new Map();
+const rolloutCache = new Map();
+const activeProcesses = new Set();
+const envStatusCache = new Map();
+let activeOAuthLogin = null;
+
+function getEffectiveCodexHome(override) {
+  if (typeof override === 'string' && override.trim()) {
+    return path.resolve(override.trim());
+  }
+  if (typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.trim()) {
+    return path.resolve(process.env.CODEX_HOME.trim());
+  }
+  return path.join(os.homedir(), '.codex');
+}
+
+export function isValidSessionId(sessionId) {
+  return typeof sessionId === 'string' && SESSION_ID_RE.test(sessionId);
+}
+
+function assertValidSessionId(sessionId) {
+  if (!isValidSessionId(sessionId)) {
+    throw new Error(`Invalid Codex sessionId: ${String(sessionId)}`);
+  }
+}
+
+function stripWinLongPrefix(p) {
+  if (typeof p !== 'string') return '';
+  if (p.startsWith('\\\\?\\UNC\\')) return '\\\\' + p.slice(8);
+  if (p.startsWith('\\\\?\\')) return p.slice(4);
+  return p;
+}
+
+function normalizeDisplayPath(p) {
+  const stripped = stripWinLongPrefix(p);
+  return stripped ? path.resolve(stripped) : '';
+}
+
+function normalizePathForCompare(p) {
+  const resolved = normalizeDisplayPath(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function toPosixRel(rel) {
+  return rel.split(path.sep).join('/');
+}
+
+function normalizeRelPathKey(rel) {
+  let clean = String(rel || '').trim().replace(/\\/g, '/');
+  while (clean.startsWith('./')) clean = clean.slice(2);
+  clean = clean.replace(/\/+/g, '/');
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
+}
+
+function sleepSyncMs(ms) {
+  const until = Date.now() + Math.max(1, ms);
+  while (Date.now() < until) {
+    // brief bounded sync backoff for lock contention
+  }
+}
+
+function isGuiCodexExe(filePath) {
+  if (!filePath) return false;
+  return /[\\/]app[\\/]Codex\.exe$/.test(filePath);
+}
+
+function isBatchScript(filePath) {
+  return Boolean(filePath && /\.(cmd|bat)$/i.test(filePath));
+}
+
+function isCmdExePath(filePath) {
+  return Boolean(filePath && /(?:^|[\\/])cmd(?:\.exe)?$/i.test(filePath));
+}
+
+function parseVersionTuple(name) {
+  const m = String(name).match(/_(\d+(?:\.\d+)+)_/);
+  if (!m) return [0];
+  return m[1].split('.').map((n) => Number.parseInt(n, 10) || 0);
+}
+
+function compareVersionDesc(a, b) {
+  const va = parseVersionTuple(a);
+  const vb = parseVersionTuple(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (vb[i] || 0) - (va[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return String(b).localeCompare(String(a));
+}
+
+function safeStat(p) {
+  try {
+    return fs.statSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function safeLstat(p) {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function safeFileExists(p) {
+  const st = safeStat(p);
+  return Boolean(st && st.isFile());
+}
+
+function isPathInsideOrEqual(rootDir, targetPath) {
+  const normRoot = normalizePathForCompare(rootDir);
+  const normTarget = normalizePathForCompare(targetPath);
+  if (normTarget === normRoot) return true;
+  const rel = path.relative(normRoot, normTarget);
+  return Boolean(rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
+function isPathInsideRoot(rootDir, targetPath) {
+  const normRoot = normalizePathForCompare(rootDir);
+  const normTarget = normalizePathForCompare(targetPath);
+  if (normTarget === normRoot) return false;
+  const rel = path.relative(normRoot, normTarget);
+  if (!rel || rel === '..') return false;
+  if (rel.startsWith('..' + path.sep) || rel.startsWith('../')) return false;
+  if (path.isAbsolute(rel)) return false;
+  return true;
+}
+
+const HELPER_EXE_RE = /(?:^|[\\/])(?:node|npm|npx|bun|deno|pwsh|powershell|cmd|sh|bash)\.exe$/i;
+const CODEX_EXE_BASENAME_RE = /^codex\.exe$/i;
+const CODEX_JS_ENTRY_RE =
+  /(?:[\\/](?:@openai[\\/])?codex[\\/]bin[\\/][^\\/]+\.(?:mjs|cjs|js)$|[\\/]codex\.(?:mjs|cjs|js)$)/i;
+
+/**
+ * Safely inspects a Windows npm `.cmd` shim WITHOUT ever executing cmd.exe.
+ * Resolves only a verified Codex `.exe` (never bare `node.exe` or helper interpreters)
+ * or a verified `@openai/codex` Node `.js` entrypoint inside the shim's own directory tree.
+ * Returns null if the shim cannot be statically verified.
+ */
+function resolveSafeNpmCmdShim(cmdFilePath) {
+  const st = safeStat(cmdFilePath);
+  if (!st || !st.isFile() || st.size === 0 || st.size > MAX_SHIM_BYTES) return null;
+
+  let text;
+  try {
+    text = fs.readFileSync(cmdFilePath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const shimDir = path.dirname(path.resolve(cmdFilePath));
+  let realShimDir;
+  try {
+    realShimDir = fs.realpathSync(shimDir);
+  } catch {
+    return null;
+  }
+
+  // Match npm/pnpm/yarn shim references using either %dp0%\... or %~dp0\... / %~dp0...
+  const matches = [...text.matchAll(/(?:%dp0%\\|%~dp0\\?)([^\r\n"%&|<>^;]+?\.(?:exe|mjs|cjs|js))/gi)];
+  let verifiedJsCandidate = null;
+
+  for (const m of matches) {
+    const relTarget = m[1].trim();
+    if (!relTarget || relTarget.includes('..')) continue;
+    const candidate = path.resolve(shimDir, relTarget);
+    if (!safeFileExists(candidate)) continue;
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(candidate);
+    } catch {
+      continue;
+    }
+    if (!isPathInsideRoot(realShimDir, realTarget)) continue;
+    if (
+      isGuiCodexExe(realTarget) ||
+      isBatchScript(realTarget) ||
+      isCmdExePath(realTarget) ||
+      HELPER_EXE_RE.test(realTarget)
+    ) {
+      continue;
+    }
+
+    if (/\.exe$/i.test(realTarget)) {
+      // ONLY accept an actual codex.exe binary, never a helper interpreter like node.exe
+      if (!CODEX_EXE_BASENAME_RE.test(path.basename(realTarget))) {
+        continue;
+      }
+      return {
+        path: realTarget,
+        launcherPath: realTarget,
+        entryArgs: [],
+        launchMode: 'exe',
+        isCmd: false,
+      };
+    }
+
+    if (/\.(?:mjs|cjs|js)$/i.test(realTarget)) {
+      if (!CODEX_JS_ENTRY_RE.test(realTarget)) {
+        continue;
+      }
+      // Prefer bundled native Windows codex.exe under vendor/ if present
+      const pkgDir = path.dirname(path.dirname(realTarget));
+      const vendorCandidates = [
+        path.join(pkgDir, 'vendor', 'x86_64-pc-windows-msvc', 'codex', 'codex.exe'),
+        path.join(pkgDir, 'vendor', 'aarch64-pc-windows-msvc', 'codex', 'codex.exe'),
+      ];
+      for (const vc of vendorCandidates) {
+        if (safeFileExists(vc)) {
+          try {
+            const realVc = fs.realpathSync(vc);
+            if (
+              !isGuiCodexExe(realVc) &&
+              CODEX_EXE_BASENAME_RE.test(path.basename(realVc)) &&
+              isPathInsideRoot(realShimDir, realVc)
+            ) {
+              return {
+                path: realVc,
+                launcherPath: realVc,
+                entryArgs: [],
+                launchMode: 'exe',
+                isCmd: false,
+              };
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      if (!verifiedJsCandidate) {
+        verifiedJsCandidate = {
+          path: realTarget,
+          launcherPath: process.execPath,
+          entryArgs: [realTarget],
+          launchMode: 'node',
+          isCmd: false,
+        };
+      }
+    }
+  }
+
+  return verifiedJsCandidate;
+}
+
+function validateDirectExecutable(candidate) {
+  if (!candidate || isGuiCodexExe(candidate) || isBatchScript(candidate) || isCmdExePath(candidate)) {
+    return null;
+  }
+  if (!safeFileExists(candidate)) return null;
+  let realPath;
+  try {
+    realPath = fs.realpathSync(candidate);
+  } catch {
+    return null;
+  }
+  if (isGuiCodexExe(realPath) || isBatchScript(realPath) || isCmdExePath(realPath)) {
+    return null;
+  }
+  if (process.platform === 'win32') {
+    if (!/\.exe$/i.test(realPath)) return null;
+  } else {
+    try {
+      fs.accessSync(realPath, fs.constants.X_OK);
+    } catch {
+      return null;
+    }
+  }
+  return {
+    path: realPath,
+    launcherPath: realPath,
+    entryArgs: [],
+    launchMode: 'exe',
+    isCmd: false,
+  };
+}
+
+function findInPath() {
+  const rawPath = process.env.PATH || process.env.Path || '';
+  if (!rawPath) return null;
+  // P2 CLI scan hygiene: skip empty or relative PATH directories (prevents CWD hijacking)
+  const dirs = rawPath
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter((d) => Boolean(d) && path.isAbsolute(d));
+
+  if (process.platform === 'win32') {
+    // Pass 1: strongly prefer native codex.exe on PATH
+    for (const dir of dirs) {
+      try {
+        const exeCandidate = path.join(dir, 'codex.exe');
+        const verified = validateDirectExecutable(exeCandidate);
+        if (verified) {
+          return { ...verified, source: 'path' };
+        }
+      } catch {
+        // continue scanning remaining PATH dirs
+      }
+    }
+    // Pass 2: safely resolve verified npm codex.cmd shim without cmd.exe
+    for (const dir of dirs) {
+      try {
+        const cmdCandidate = path.join(dir, 'codex.cmd');
+        if (safeFileExists(cmdCandidate)) {
+          const resolved = resolveSafeNpmCmdShim(cmdCandidate);
+          if (resolved) {
+            return { ...resolved, source: 'path-shim-resolved' };
+          }
+        }
+      } catch {
+        // continue scanning remaining PATH dirs
+      }
+    }
+    return null;
+  }
+
+  for (const dir of dirs) {
+    try {
+      const candidate = path.join(dir, 'codex');
+      const verified = validateDirectExecutable(candidate);
+      if (verified) {
+        return { ...verified, source: 'path' };
+      }
+    } catch {
+      // continue scanning remaining PATH dirs
+    }
+  }
+  return null;
+}
+
+function getTrustedWindowsSystemTool(relSegments) {
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  return path.join(sysRoot, ...relSegments);
+}
+
+function findInWindowsApps() {
+  if (process.platform !== 'win32') return null;
+
+  const winAppsRoot = path.join(
+    process.env.ProgramFiles || 'C:\\Program Files',
+    'WindowsApps',
+  );
+  const regExe = getTrustedWindowsSystemTool(['System32', 'reg.exe']);
+  const psExe = getTrustedWindowsSystemTool([
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  ]);
+  const candidates = [];
+
+  try {
+    const entries = fs.readdirSync(winAppsRoot);
+    for (const entry of entries) {
+      if (/^OpenAI\.Codex_/i.test(entry)) {
+        candidates.push({
+          pkgName: entry,
+          exePath: path.join(winAppsRoot, entry, 'app', 'resources', 'codex.exe'),
+        });
+      }
+    }
+  } catch {
+    // Expected EPERM on Windows 11 default WindowsApps ACL
+  }
+
+  if (candidates.length === 0 && safeFileExists(regExe)) {
+    try {
+      const out = execFileSync(
+        regExe,
+        [
+          'query',
+          'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages',
+          '/f',
+          'OpenAI.Codex_',
+          '/k',
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 3000,
+          windowsHide: true,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      );
+      for (const line of out.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('HKEY_')) continue;
+        const pkgName = trimmed.slice(trimmed.lastIndexOf('\\') + 1);
+        if (!/^OpenAI\.Codex_/i.test(pkgName)) continue;
+        let exePath = path.join(winAppsRoot, pkgName, 'app', 'resources', 'codex.exe');
+        if (!safeFileExists(exePath)) {
+          try {
+            const valOut = execFileSync(regExe, ['query', trimmed, '/v', 'PackageRootFolder'], {
+              encoding: 'utf8',
+              timeout: 2000,
+              windowsHide: true,
+              shell: false,
+              stdio: ['ignore', 'pipe', 'ignore'],
+            });
+            const m = valOut.match(/PackageRootFolder\s+REG_\w+\s+(.+)/i);
+            if (m && m[1]) {
+              exePath = path.join(m[1].trim(), 'app', 'resources', 'codex.exe');
+            }
+          } catch {
+            // ignore
+          }
+        }
+        candidates.push({ pkgName, exePath });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (candidates.length === 0 && safeFileExists(psExe)) {
+    try {
+      const out = execFileSync(
+        psExe,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation)",
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 6000,
+          windowsHide: true,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      );
+      for (const line of out.split(/\r?\n/)) {
+        const loc = line.trim();
+        if (!loc) continue;
+        candidates.push({
+          pkgName: path.basename(loc),
+          exePath: path.join(loc, 'app', 'resources', 'codex.exe'),
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  candidates.sort((a, b) => compareVersionDesc(a.pkgName, b.pkgName));
+  for (const c of candidates) {
+    const verified = validateDirectExecutable(c.exePath);
+    if (verified) {
+      return { ...verified, source: 'windowsapps' };
+    }
+  }
+  return null;
+}
+
+function findInStandardUserDirs() {
+  const home = os.homedir();
+  const dirs = [];
+
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    dirs.push(
+      path.join(appData, 'npm'),
+      path.join(localAppData, 'Volta', 'bin'),
+      path.join(home, '.bun', 'bin'),
+    );
+  } else if (process.platform === 'darwin') {
+    dirs.push('/opt/homebrew/bin', '/usr/local/bin');
+  } else {
+    dirs.push(path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin'));
+  }
+
+  if (process.platform === 'win32') {
+    // Pass 1: native codex.exe in standard user install dirs
+    for (const dir of dirs) {
+      const verified = validateDirectExecutable(path.join(dir, 'codex.exe'));
+      if (verified) return { ...verified, source: 'user-install-dir' };
+    }
+    // Pass 2: verified npm/volta/bun .cmd shim resolved statically without cmd.exe
+    for (const dir of dirs) {
+      const cmdPath = path.join(dir, 'codex.cmd');
+      if (safeFileExists(cmdPath)) {
+        const resolved = resolveSafeNpmCmdShim(cmdPath);
+        if (resolved) return { ...resolved, source: 'user-install-dir-shim' };
+      }
+    }
+    return null;
+  }
+
+  for (const dir of dirs) {
+    const verified = validateDirectExecutable(path.join(dir, 'codex'));
+    if (verified) return { ...verified, source: 'user-install-dir' };
+  }
+  return null;
+}
+
+export function resolveCodexCliBinary(options = {}) {
+  const envBin = process.env.CODEX_BIN ? process.env.CODEX_BIN.trim() : '';
+  if (
+    !options.noCache &&
+    cachedResolvedBinary &&
+    cachedEnvCodexBin === envBin &&
+    cachedResolvedBinary.path &&
+    safeFileExists(cachedResolvedBinary.path)
+  ) {
+    return { ...cachedResolvedBinary, entryArgs: [...(cachedResolvedBinary.entryArgs || [])] };
+  }
+
+  cachedEnvCodexBin = envBin;
+
+  if (envBin) {
+    const resolvedEnv = path.resolve(envBin);
+    if (isBatchScript(resolvedEnv)) {
+      const shimResolved = resolveSafeNpmCmdShim(resolvedEnv);
+      if (shimResolved) {
+        cachedResolvedBinary = { ...shimResolved, source: 'env-shim-resolved' };
+        return { ...cachedResolvedBinary, entryArgs: [...cachedResolvedBinary.entryArgs] };
+      }
+      // Explicitly refuse unverified batch scripts when CODEX_BIN points to .cmd/.bat
+      cachedResolvedBinary = null;
+      return {
+        path: null,
+        launcherPath: null,
+        entryArgs: [],
+        launchMode: null,
+        source: 'rejected-batch-shim',
+        isCmd: false,
+        error: `Refusing to execute Windows batch script via cmd.exe: ${resolvedEnv}`,
+      };
+    }
+
+    const verifiedEnv = validateDirectExecutable(resolvedEnv);
+    if (verifiedEnv) {
+      cachedResolvedBinary = { ...verifiedEnv, source: 'env' };
+      return { ...cachedResolvedBinary, entryArgs: [] };
+    }
+  }
+
+  const fromPath = findInPath();
+  if (fromPath) {
+    cachedResolvedBinary = fromPath;
+    return { ...cachedResolvedBinary, entryArgs: [...(cachedResolvedBinary.entryArgs || [])] };
+  }
+
+  const fromWinApps = findInWindowsApps();
+  if (fromWinApps) {
+    cachedResolvedBinary = fromWinApps;
+    return { ...cachedResolvedBinary, entryArgs: [] };
+  }
+
+  const fromUserDirs = findInStandardUserDirs();
+  if (fromUserDirs) {
+    cachedResolvedBinary = fromUserDirs;
+    return { ...cachedResolvedBinary, entryArgs: [...(cachedResolvedBinary.entryArgs || [])] };
+  }
+
+  cachedResolvedBinary = null;
+  return {
+    path: null,
+    launcherPath: null,
+    entryArgs: [],
+    launchMode: null,
+    source: 'not-found',
+    isCmd: false,
+  };
+}
+
+function assertSafeLaunchBinary(bin) {
+  if (!bin || !bin.path) {
+    throw new Error(
+      bin?.error ||
+        'Unable to locate headless codex CLI binary. Set CODEX_BIN to a verified .exe, install codex on PATH, or install OpenAI Codex Windows app.',
+    );
+  }
+  const launcher = bin.launcherPath || bin.path;
+  if (
+    bin.isCmd ||
+    isBatchScript(bin.path) ||
+    isBatchScript(launcher) ||
+    isCmdExePath(launcher) ||
+    isGuiCodexExe(bin.path) ||
+    isGuiCodexExe(launcher)
+  ) {
+    throw new Error(`Refusing unsafe Codex launcher: ${launcher}`);
+  }
+  if (!path.isAbsolute(launcher) || !safeFileExists(launcher)) {
+    throw new Error(`Codex launcher binary does not exist: ${launcher}`);
+  }
+  return {
+    launcher,
+    entryArgs: Array.isArray(bin.entryArgs) ? bin.entryArgs : [],
+  };
+}
+
+function requireCodexCliBinary() {
+  const bin = resolveCodexCliBinary();
+  assertSafeLaunchBinary(bin);
+  return bin;
+}
+
+function spawnCodexProcess(bin, args, options = {}) {
+  const { launcher, entryArgs } = assertSafeLaunchBinary(bin);
+  const spawnOpts = {
+    cwd: options.cwd || process.cwd(),
+    env: options.env || process.env,
+    windowsHide: true,
+    shell: false,
+    detached: process.platform !== 'win32',
+    stdio: options.stdio || ['pipe', 'pipe', 'pipe'],
+  };
+  return spawn(launcher, [...entryArgs, ...args], spawnOpts);
+}
+
+function execCodexSync(bin, args, timeoutMs = 15000, options = {}) {
+  const { launcher, entryArgs } = assertSafeLaunchBinary(bin);
+  const start = performance.now();
+  const res = spawnSync(launcher, [...entryArgs, ...args], {
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    windowsHide: true,
+    shell: false,
+    env: options.env || process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const durationMs = Math.round(performance.now() - start);
+  const stdout = String(res.stdout || '').trim();
+  const stderr = String(res.stderr || (res.error ? res.error.message : '') || '').trim();
+  const exitCode = typeof res.status === 'number' ? res.status : 1;
+  return {
+    ok: !res.error && exitCode === 0,
+    exitCode,
+    stdout,
+    stderr,
+    durationMs,
+  };
+}
+
+/**
+ * Kills the entire child process tree cleanly:
+ * - Windows: invokes `taskkill.exe /F /T /PID <pid>` BEFORE killing parent so descendant processes
+ *   cannot detach/orphan before the tree walk completes.
+ * - POSIX: signals the detached process group `-pid` with SIGTERM, then SIGKILL.
+ */
+function killProcessTree(child) {
+  if (!child) return;
+  const pid = child.pid;
+
+  if (process.platform === 'win32') {
+    if (pid) {
+      try {
+        const taskkill = path.join(
+          process.env.SystemRoot || 'C:\\Windows',
+          'System32',
+          'taskkill.exe',
+        );
+        spawnSync(safeFileExists(taskkill) ? taskkill : 'taskkill.exe', ['/F', '/T', '/PID', String(pid)], {
+          timeout: 2500,
+          windowsHide: true,
+          shell: false,
+          stdio: 'ignore',
+        });
+      } catch {
+        // fallback below
+      }
+    }
+    try {
+      if (!child.killed) child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  if (pid) {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    setTimeout(() => {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, 1500).unref();
+  } else {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function registerActiveProcess(entry) {
+  activeProcesses.add(entry);
+  return () => {
+    activeProcesses.delete(entry);
+  };
+}
+
+export function getActiveProcessCount() {
+  return activeProcesses.size;
+}
+
+export function cancelAllActiveProcesses(reason = 'cancelled') {
+  for (const entry of [...activeProcesses]) {
+    try {
+      if (typeof entry.cancel === 'function') {
+        entry.cancel(reason);
+      } else if (entry.child) {
+        killProcessTree(entry.child);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function cancelAllActiveProcessesAsync(reason = 'cancelled', waitMs = 2000) {
+  cancelAllActiveProcesses(reason);
+  if (activeProcesses.size === 0) return;
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  while (activeProcesses.size > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
+function execCodexAsync(bin, args, { cwd, env, timeoutMs = 30000, signal } = {}) {
+  return new Promise((resolve) => {
+    const start = performance.now();
+    if (signal?.aborted) {
+      resolve({
+        ok: false,
+        exitCode: 130,
+        stdout: '',
+        stderr: 'Process cancelled',
+        durationMs: 0,
+        timedOut: false,
+        cancelled: true,
+      });
+      return;
+    }
+    let child;
+    try {
+      child = spawnCodexProcess(bin, args, {
+        cwd: cwd || process.cwd(),
+        env: env || process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: err.message,
+        durationMs: Math.round(performance.now() - start),
+        timedOut: false,
+        cancelled: false,
+      });
+      return;
+    }
+
+    const stdoutDec = new StringDecoder('utf8');
+    const stderrDec = new StringDecoder('utf8');
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let killGraceTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      unregister();
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const settleOnce = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const forceTerminate = (isTimeout) => {
+      if (isTimeout) timedOut = true;
+      else cancelled = true;
+      killProcessTree(child);
+      if (!killGraceTimer) {
+        killGraceTimer = setTimeout(() => {
+          try {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // ignore
+          }
+          const finalOut = (stdout + stdoutDec.end()).trim();
+          const finalErr = (stderr + stderrDec.end()).trim();
+          settleOnce({
+            ok: false,
+            exitCode: timedOut ? 124 : 130,
+            stdout: finalOut,
+            stderr: timedOut
+              ? `${finalErr}\nProcess timed out after ${timeoutMs}ms`.trim()
+              : `${finalErr}\nProcess cancelled`.trim(),
+            durationMs: Math.round(performance.now() - start),
+            timedOut,
+            cancelled,
+          });
+        }, KILL_GRACE_MS);
+        killGraceTimer.unref();
+      }
+    };
+
+    const onAbort = () => forceTerminate(false);
+    const unregister = registerActiveProcess({
+      child,
+      cancel: () => forceTerminate(false),
+    });
+
+    if (signal) {
+      if (signal.aborted) {
+        forceTerminate(false);
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => forceTerminate(true), timeoutMs);
+
+    child.stdout?.on('data', (chunk) => {
+      if (stdout.length < MAX_STDERR_CHARS) {
+        stdout += stdoutDec.write(chunk);
+      }
+    });
+    child.stderr?.on('data', (chunk) => {
+      if (stderr.length < MAX_STDERR_CHARS) {
+        stderr += stderrDec.write(chunk);
+      }
+    });
+    child.on('error', (err) => {
+      settleOnce({
+        ok: false,
+        exitCode: 1,
+        stdout: (stdout + stdoutDec.end()).trim(),
+        stderr: `${stderr}${stderrDec.end()}\n${err.message}`.trim(),
+        durationMs: Math.round(performance.now() - start),
+        timedOut,
+        cancelled,
+      });
+    });
+    child.on('close', (code) => {
+      const finalOut = (stdout + stdoutDec.end()).trim();
+      const finalErr = (stderr + stderrDec.end()).trim();
+      const exitCode = timedOut ? 124 : cancelled ? 130 : (typeof code === 'number' ? code : 1);
+      settleOnce({
+        ok: !timedOut && !cancelled && exitCode === 0,
+        exitCode,
+        stdout: finalOut,
+        stderr: timedOut
+          ? `${finalErr}\nProcess timed out after ${timeoutMs}ms`.trim()
+          : cancelled
+            ? `${finalErr}\nProcess cancelled`.trim()
+            : finalErr,
+        durationMs: Math.round(performance.now() - start),
+        timedOut,
+        cancelled,
+      });
+    });
+  });
+}
+
+// ============================================================================
+// Shared Strict Input Validation (MCP + CLI + Direct Library Calls)
+// ============================================================================
+
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+
+function assertNoUnknownKeys(obj, allowedKeys, label) {
+  for (const key of Object.keys(obj || {})) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Unknown parameter "${key}" for ${label}`);
+    }
+  }
+}
+
+function validateTimeoutParam(rawTimeout) {
+  if (rawTimeout === undefined) return DEFAULT_TIMEOUT_MS;
+  if (typeof rawTimeout !== 'number' || !Number.isFinite(rawTimeout)) {
+    throw new Error(`timeoutMs must be a finite number (got ${typeof rawTimeout})`);
+  }
+  const intVal = Math.trunc(rawTimeout);
+  if (intVal !== rawTimeout || intVal < MIN_TIMEOUT_MS || intVal > MAX_TIMEOUT_MS) {
+    throw new Error(
+      `timeoutMs must be an integer between ${MIN_TIMEOUT_MS} and ${MAX_TIMEOUT_MS} (got ${rawTimeout})`,
+    );
+  }
+  return intVal;
+}
+
+function validatePromptParam(prompt) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    throw new Error('prompt must be a non-empty string');
+  }
+  if (prompt.includes('\0')) {
+    throw new Error('prompt must not contain NUL bytes');
+  }
+  if (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
+    throw new Error(`prompt exceeds maximum allowed size of ${MAX_PROMPT_BYTES} bytes`);
+  }
+  return prompt;
+}
+
+function validateOptionalString(val, name, maxLen = 512) {
+  if (val === undefined) return undefined;
+  if (typeof val !== 'string') {
+    throw new Error(`${name} must be a string`);
+  }
+  if (val.includes('\0')) {
+    throw new Error(`${name} must not contain NUL bytes`);
+  }
+  if (val.length > maxLen) {
+    throw new Error(`${name} exceeds max length (${maxLen})`);
+  }
+  return val;
+}
+
+function validateOptionalModel(model) {
+  if (model === undefined) return undefined;
+  if (typeof model !== 'string' || !model.trim()) {
+    throw new Error('model must be a non-empty string when provided');
+  }
+  const trimmed = model.trim();
+  if (!SAFE_MODEL_RE.test(trimmed)) {
+    throw new Error(`Invalid model identifier: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+function validateOptionalEffort(effort) {
+  if (effort === undefined) return undefined;
+  if (typeof effort !== 'string' || !ALLOWED_EFFORTS.has(effort)) {
+    throw new Error(
+      `Invalid effort "${String(effort)}". Allowed: ${[...ALLOWED_EFFORTS].join(', ')}`,
+    );
+  }
+  return effort;
+}
+
+const RUN_ALLOWED_KEYS = new Set([
+  'cwd',
+  'prompt',
+  'title',
+  'agyConversationId',
+  'agyConversationTitle',
+  'sandbox',
+  'model',
+  'effort',
+  'worktree',
+  'timeoutMs',
+  'signal',
+]);
+
+export function validateRunParams(raw = {}, { allowSignal = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('codex_run arguments must be an object');
+  }
+  const allowed = allowSignal
+    ? RUN_ALLOWED_KEYS
+    : new Set([...RUN_ALLOWED_KEYS].filter((k) => k !== 'signal'));
+  assertNoUnknownKeys(raw, allowed, 'codex_run');
+
+  if (typeof raw.cwd !== 'string' || !raw.cwd.trim() || raw.cwd.includes('\0')) {
+    throw new Error('cwd must be a valid non-empty directory path string');
+  }
+  const prompt = validatePromptParam(raw.prompt);
+  const title = validateOptionalString(raw.title, 'title', 200);
+  const agyConversationId = validateOptionalString(
+    raw.agyConversationId,
+    'agyConversationId',
+    128,
+  );
+  const agyConversationTitle = validateOptionalString(
+    raw.agyConversationTitle,
+    'agyConversationTitle',
+    300,
+  );
+
+  const sandbox = raw.sandbox === undefined ? 'workspace-write' : raw.sandbox;
+  if (typeof sandbox !== 'string' || !ALLOWED_SANDBOXES.has(sandbox)) {
+    throw new Error(
+      `Invalid sandbox "${String(sandbox)}". Allowed: ${[...ALLOWED_SANDBOXES].join(', ')}`,
+    );
+  }
+
+  let worktree = false;
+  if (raw.worktree !== undefined) {
+    if (typeof raw.worktree !== 'boolean') {
+      throw new Error(
+        `worktree must be a boolean (got ${typeof raw.worktree}: ${JSON.stringify(raw.worktree)})`,
+      );
+    }
+    worktree = raw.worktree;
+  }
+
+  const model = validateOptionalModel(raw.model);
+  const effort = validateOptionalEffort(raw.effort);
+  const timeoutMs = validateTimeoutParam(raw.timeoutMs);
+
+  return {
+    cwd: raw.cwd.trim(),
+    prompt,
+    title,
+    agyConversationId,
+    agyConversationTitle,
+    sandbox,
+    model,
+    effort,
+    worktree,
+    timeoutMs,
+    ...(allowSignal && raw.signal ? { signal: raw.signal } : {}),
+  };
+}
+
+const RESUME_ALLOWED_KEYS = new Set([
+  'sessionId',
+  'prompt',
+  'model',
+  'effort',
+  'timeoutMs',
+  'signal',
+]);
+
+export function validateResumeParams(raw = {}, { allowSignal = false } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('codex_resume arguments must be an object');
+  }
+  const allowed = allowSignal
+    ? RESUME_ALLOWED_KEYS
+    : new Set([...RESUME_ALLOWED_KEYS].filter((k) => k !== 'signal'));
+  assertNoUnknownKeys(raw, allowed, 'codex_resume');
+
+  assertValidSessionId(raw.sessionId);
+  const prompt = validatePromptParam(raw.prompt);
+  const model = validateOptionalModel(raw.model);
+  const effort = validateOptionalEffort(raw.effort);
+  const timeoutMs = validateTimeoutParam(raw.timeoutMs);
+
+  return {
+    sessionId: raw.sessionId,
+    prompt,
+    model,
+    effort,
+    timeoutMs,
+    ...(allowSignal && raw.signal ? { signal: raw.signal } : {}),
+  };
+}
+
+const LIST_ALLOWED_KEYS = new Set(['agyConversationId', 'scope']);
+
+export function validateListParams(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('codex_list arguments must be an object');
+  }
+  assertNoUnknownKeys(raw, LIST_ALLOWED_KEYS, 'codex_list');
+
+  const agyConversationId = validateOptionalString(
+    raw.agyConversationId,
+    'agyConversationId',
+    128,
+  );
+  const scope = raw.scope === undefined ? 'all' : raw.scope;
+  if (typeof scope !== 'string' || !ALLOWED_LIST_SCOPES.has(scope)) {
+    throw new Error(
+      `Invalid scope "${String(scope)}". Allowed: ${[...ALLOWED_LIST_SCOPES].join(', ')}`,
+    );
+  }
+  return { agyConversationId, scope };
+}
+
+export function validateSessionIdOnlyParams(raw = {}, label = 'session') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${label} arguments must be an object`);
+  }
+  assertNoUnknownKeys(raw, new Set(['sessionId']), label);
+  assertValidSessionId(raw.sessionId);
+  return { sessionId: raw.sessionId };
+}
+
+// ============================================================================
+// Doctor & Native SQLite State (Tri-State + Retry + Last-Known-Good)
+// ============================================================================
+
+function resolveStateDbPath(codexHomeOverride) {
+  const effectiveHome = getEffectiveCodexHome(codexHomeOverride);
+  const defaultPath = path.join(effectiveHome, 'state_5.sqlite');
+  try {
+    const entries = fs.readdirSync(effectiveHome);
+    const matches = entries
+      .map((name) => {
+        const m = /^state_(\d+)\.sqlite$/i.exec(name);
+        return m ? { name, ver: Number.parseInt(m[1], 10) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.ver - a.ver);
+    for (const candidate of matches) {
+      const full = path.join(effectiveHome, candidate.name);
+      if (safeFileExists(full)) return full;
+    }
+  } catch {
+    // ignore
+  }
+  return defaultPath;
+}
+
+function getLastKnownGoodNative(dbPath) {
+  if (!dbPath) return null;
+  return lastKnownGoodNativeByPath.get(normalizePathForCompare(dbPath)) || null;
+}
+
+const DESIRED_THREAD_COLUMNS = [
+  'id',
+  'rollout_path',
+  'cwd',
+  'title',
+  'name',
+  'first_user_message',
+  'preview',
+  'model',
+  'reasoning_effort',
+  'sandbox_policy',
+  'tokens_used',
+  'archived',
+  'archived_at',
+  'git_branch',
+  'created_at',
+  'updated_at',
+  'created_at_ms',
+  'updated_at_ms',
+];
+
+function isTransientSqliteLockError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('locked') ||
+    msg.includes('busy') ||
+    msg.includes('sqlite_busy') ||
+    msg.includes('sqlite_locked') ||
+    err?.code === 'EBUSY'
+  );
+}
+
+/**
+ * Tri-state reader for native Codex SQLite thread table:
+ * Returns `{ status: 'ok' | 'unavailable' | 'incompatible', threads: Map, error: string | null, dbPath }`.
+ * Opens strictly read-only with bounded lock retries and caches last-known-good snapshot.
+ */
+export function readNativeThreadsMap() {
+  const dbPath = resolveStateDbPath();
+  if (typeof DatabaseSync !== 'function') {
+    return {
+      status: 'unavailable',
+      threads: new Map(),
+      error: `node:sqlite is unavailable on Node ${process.version} (requires Node.js >= 22.13; verified on v24)`,
+      dbPath,
+    };
+  }
+  if (!safeFileExists(dbPath)) {
+    return {
+      status: 'unavailable',
+      threads: new Map(),
+      error: `Native Codex SQLite database not found: ${dbPath}`,
+      dbPath,
+    };
+  }
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= SQLITE_RETRY_DELAYS_MS.length; attempt++) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const tableRow = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='threads'")
+        .get();
+      if (!tableRow) {
+        return {
+          status: 'incompatible',
+          threads: new Map(),
+          error: 'Native Codex SQLite schema missing "threads" table',
+          dbPath,
+        };
+      }
+
+      const tableCols = new Set(
+        db.prepare('PRAGMA table_info(threads)').all().map((c) => c.name),
+      );
+      if (!tableCols.has('id') || !tableCols.has('archived')) {
+        return {
+          status: 'incompatible',
+          threads: new Map(),
+          error: 'Native Codex SQLite "threads" table missing required id/archived columns',
+          dbPath,
+        };
+      }
+
+      const selectCols = DESIRED_THREAD_COLUMNS.filter((c) => tableCols.has(c));
+      const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads`).all();
+      const result = new Map();
+      for (const row of rows) {
+        if (!row || !row.id) continue;
+        const normalized = { ...row };
+        if (typeof normalized.cwd === 'string') {
+          normalized.cwd = stripWinLongPrefix(normalized.cwd);
+        }
+        if (typeof normalized.rollout_path === 'string') {
+          normalized.rollout_path = stripWinLongPrefix(normalized.rollout_path);
+        }
+        result.set(String(row.id), normalized);
+      }
+
+      lastKnownGoodNativeByPath.set(normalizePathForCompare(dbPath), {
+        threads: new Map(result),
+        fetchedAtMs: Date.now(),
+        dbPath,
+      });
+      return {
+        status: 'ok',
+        threads: result,
+        error: null,
+        dbPath,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < SQLITE_RETRY_DELAYS_MS.length && isTransientSqliteLockError(err)) {
+        sleepSyncMs(SQLITE_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      break;
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return {
+    status: 'unavailable',
+    threads: new Map(),
+    error: lastErr?.message || 'Unable to read native Codex SQLite database',
+    dbPath,
+  };
+}
+
+// ============================================================================
+// Phase 2: Zero-Secret Config Inspection, Environment Readiness & Onboarding
+// ============================================================================
+
+function stripTomlInlineComment(raw) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else {
+      if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '#') return raw.slice(0, i).trim();
+    }
+  }
+  return raw.trim();
+}
+
+function parseTomlScalar(rawVal) {
+  const v = stripTomlInlineComment(rawVal);
+  if (!v) return null;
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  if (v.length >= 2 && v[0] === '"' && v[v.length - 1] === '"') {
+    try {
+      return JSON.parse(v);
+    } catch {
+      return v.slice(1, -1);
+    }
+  }
+  if (v.length >= 2 && v[0] === "'" && v[v.length - 1] === "'") {
+    return v.slice(1, -1);
+  }
+  return v;
+}
+
+export const ALLOWED_AUTH_STATUS_ENUMS = new Set([
+  'logged-in-chatgpt',
+  'logged-in-api-key',
+  'logged-in',
+  'not-logged-in',
+  'unknown',
+]);
+
+function classifyLoginStatusEnum(ok, rawCombined) {
+  const text = String(rawCombined || '');
+  if (ok) {
+    if (/chatgpt/i.test(text)) return 'logged-in-chatgpt';
+    if (/api[\s_-]*key/i.test(text)) return 'logged-in-api-key';
+    return 'logged-in';
+  }
+  if (/not\s+logged\s+in|logged\s+out|unauthenticated/i.test(text)) {
+    return 'not-logged-in';
+  }
+  return 'unknown';
+}
+
+/**
+ * Safely parses non-secret metadata from `<codexHome>/config.toml`.
+ * Uses null-prototype maps (immune to __proto__/constructor pollution) and
+ * NEVER returns secret tokens, bearer tokens, API keys, or raw URLs.
+ */
+function parseCodexConfigMetadata(codexHome) {
+  const configPath = path.join(codexHome, 'config.toml');
+  const authFilePath = path.join(codexHome, 'auth.json');
+  const hasAuthFile = safeFileExists(authFilePath);
+  const emptyProviders = Object.create(null);
+  const empty = {
+    exists: false,
+    path: configPath,
+    hasAuthFile,
+    model: null,
+    reasoningEffort: null,
+    modelProvider: null,
+    activeProvider: null,
+    providers: emptyProviders,
+  };
+
+  const st = safeStat(configPath);
+  if (!st || !st.isFile() || st.size > MAX_CONFIG_TOML_BYTES) {
+    return empty;
+  }
+
+  let content;
+  try {
+    content = fs.readFileSync(configPath, 'utf8');
+  } catch {
+    return empty;
+  }
+
+  let section = 'top';
+  let currentProviderId = null;
+  let model = null;
+  let reasoningEffort = null;
+  let modelProvider = null;
+  const providers = Object.create(null);
+
+  const ensureProvider = (id) => {
+    if (!Object.prototype.hasOwnProperty.call(providers, id)) {
+      providers[id] = {
+        id,
+        hasBaseUrl: false,
+        requiresOpenaiAuth: null,
+        hasBearerToken: false,
+        envKeyName: null,
+      };
+    }
+    return providers[id];
+  };
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    if (line.startsWith('[')) {
+      const cleanedHeader = stripTomlInlineComment(line);
+      const secMatch = /^\[\s*([^\]]+?)\s*\]$/.exec(cleanedHeader);
+      if (secMatch) {
+        const secName = secMatch[1].trim();
+        const provMatch = /^model_providers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))$/.exec(
+          secName,
+        );
+        if (provMatch) {
+          section = 'provider';
+          currentProviderId = provMatch[1] || provMatch[2] || provMatch[3];
+          ensureProvider(currentProviderId);
+        } else {
+          section = 'other';
+          currentProviderId = null;
+        }
+      }
+      continue;
+    }
+
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = line.slice(0, eqIdx).trim();
+    const val = parseTomlScalar(line.slice(eqIdx + 1));
+
+    if (section === 'top') {
+      if (key === 'model' && typeof val === 'string' && val.trim()) {
+        model = val.trim();
+      } else if (key === 'model_reasoning_effort' && typeof val === 'string' && val.trim()) {
+        reasoningEffort = val.trim();
+      } else if (key === 'model_provider' && typeof val === 'string' && val.trim()) {
+        modelProvider = val.trim();
+      }
+    } else if (section === 'provider' && currentProviderId) {
+      const p = ensureProvider(currentProviderId);
+      if (key === 'base_url') {
+        p.hasBaseUrl = typeof val === 'string' && val.trim().length > 0;
+      } else if (key === 'requires_openai_auth' && typeof val === 'boolean') {
+        p.requiresOpenaiAuth = val;
+      } else if (
+        key === 'experimental_bearer_token' ||
+        key === 'bearer_token' ||
+        key === 'api_key'
+      ) {
+        // Boolean presence ONLY — never store the secret value
+        if (typeof val === 'string' && val.trim().length > 0) {
+          p.hasBearerToken = true;
+        }
+      } else if (key === 'env_key' && typeof val === 'string' && val.trim()) {
+        // Store the environment variable NAME only — never its value
+        p.envKeyName = val.trim();
+      }
+    }
+  }
+
+  const activeProvider =
+    modelProvider && Object.prototype.hasOwnProperty.call(providers, modelProvider)
+      ? { ...providers[modelProvider] }
+      : null;
+
+  return {
+    exists: true,
+    path: configPath,
+    hasAuthFile,
+    model,
+    reasoningEffort,
+    modelProvider,
+    activeProvider,
+    providers,
+  };
+}
+
+function buildEnvCacheKey(codexHome, binPath, configMeta) {
+  const cfgSt = safeStat(path.join(codexHome, 'config.toml'));
+  const authSt = safeStat(path.join(codexHome, 'auth.json'));
+  const cfgSig = cfgSt ? `${cfgSt.size}:${cfgSt.mtimeMs}` : 'none';
+  const authSig = authSt ? `${authSt.size}:${authSt.mtimeMs}` : 'none';
+  const hasOpenAi =
+    typeof process.env.OPENAI_API_KEY === 'string' && process.env.OPENAI_API_KEY.trim().length > 0
+      ? '1'
+      : '0';
+  const provEnvName = configMeta?.activeProvider?.envKeyName || '';
+  const hasProvEnv =
+    provEnvName &&
+    typeof process.env[provEnvName] === 'string' &&
+    process.env[provEnvName].trim().length > 0
+      ? '1'
+      : '0';
+  return `${normalizePathForCompare(codexHome)}|${binPath || 'none'}|${hasOpenAi}|${provEnvName}:${hasProvEnv}|${cfgSig}|${authSig}`;
+}
+
+export function inspectCodexEnvironment(options = {}) {
+  const effectiveCodexHome = getEffectiveCodexHome(options.codexHome);
+  const force = Boolean(options.force);
+  const bin = resolveCodexCliBinary({ noCache: force });
+  const configMeta = parseCodexConfigMetadata(effectiveCodexHome);
+  const cacheKey = buildEnvCacheKey(effectiveCodexHome, bin.path, configMeta);
+
+  if (!force) {
+    const cached = envStatusCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAtMs < ENV_STATUS_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
+
+  const checkedAt = new Date().toISOString();
+
+  if (!bin.path) {
+    const missingResult = {
+      ready: false,
+      reasonCode: 'CODEX_CLI_MISSING',
+      authMethod: null,
+      codexHome: effectiveCodexHome,
+      cli: {
+        found: false,
+        path: null,
+        source: bin.source || 'not-found',
+        launchMode: null,
+      },
+      config: configMeta,
+      auth: {
+        checked: false,
+        loggedIn: false,
+        method: null,
+        status: 'unknown',
+      },
+      remediation:
+        'Headless codex-cli was not found. Install it via `npm install -g @openai/codex` (or install OpenAI Codex) and re-check.',
+      checkedAt,
+    };
+    envStatusCache.set(cacheKey, { cachedAtMs: Date.now(), value: missingResult });
+    return missingResult;
+  }
+
+  const cliInfo = {
+    found: true,
+    path: bin.path,
+    source: bin.source,
+    launchMode: bin.launchMode || 'exe',
+  };
+
+  let ready = false;
+  let authMethod = null;
+  let authStatusEnum = 'unknown';
+
+  // 1. Custom provider in config.toml (P1-4: never mark ready if declared env_key is missing!)
+  const activeProv = configMeta.activeProvider;
+  const provEnvReady = Boolean(
+    activeProv?.envKeyName &&
+      typeof process.env[activeProv.envKeyName] === 'string' &&
+      process.env[activeProv.envKeyName].trim().length > 0,
+  );
+  const customProviderBlocksOpenAiFallback = Boolean(
+    activeProv &&
+      activeProv.requiresOpenaiAuth === false &&
+      activeProv.envKeyName &&
+      !provEnvReady &&
+      !activeProv.hasBearerToken,
+  );
+
+  if (activeProv) {
+    if (activeProv.hasBearerToken === true || provEnvReady) {
+      ready = true;
+      authMethod = 'config-toml';
+      authStatusEnum = 'logged-in-api-key';
+    } else if (activeProv.requiresOpenaiAuth === false && !activeProv.envKeyName) {
+      ready = true;
+      authMethod = 'config-toml';
+      authStatusEnum = 'logged-in';
+    } else if (customProviderBlocksOpenAiFallback) {
+      ready = false;
+      authMethod = null;
+      authStatusEnum = 'not-logged-in';
+    }
+  }
+
+  // 2. OPENAI_API_KEY in environment (skipped if custom provider explicitly requires a different missing env_key)
+  if (
+    !ready &&
+    !customProviderBlocksOpenAiFallback &&
+    typeof process.env.OPENAI_API_KEY === 'string' &&
+    process.env.OPENAI_API_KEY.trim().length > 0
+  ) {
+    ready = true;
+    authMethod = 'env-api-key';
+    authStatusEnum = 'logged-in-api-key';
+  }
+
+  // 3. Native `codex login status` scoped to effectiveCodexHome (P1-2: map strictly to fixed enum!)
+  if (!ready && !customProviderBlocksOpenAiFallback) {
+    const lRes = execCodexSync(bin, ['login', 'status'], 8000, {
+      env: { ...process.env, CODEX_HOME: effectiveCodexHome },
+    });
+    authStatusEnum = classifyLoginStatusEnum(lRes.ok, `${lRes.stdout}\n${lRes.stderr}`);
+    if (lRes.ok) {
+      ready = true;
+      authMethod = 'codex-login';
+    }
+  }
+
+  const result = {
+    ready,
+    reasonCode: ready ? null : 'CODEX_AUTH_REQUIRED',
+    authMethod,
+    codexHome: effectiveCodexHome,
+    cli: cliInfo,
+    config: configMeta,
+    auth: {
+      checked: true,
+      loggedIn: ready,
+      method: authMethod,
+      status: authStatusEnum,
+    },
+    remediation: ready
+      ? null
+      : customProviderBlocksOpenAiFallback
+        ? `Set the configured provider environment variable (${activeProv.envKeyName}) or update config.toml.`
+        : 'Run `codex login` (ChatGPT OAuth) or configure an API key via Codex Hub.',
+    checkedAt,
+  };
+
+  if (envStatusCache.size >= 16) {
+    const oldest = envStatusCache.keys().next().value;
+    if (oldest !== undefined) envStatusCache.delete(oldest);
+  }
+  envStatusCache.set(cacheKey, { cachedAtMs: Date.now(), value: result });
+  return result;
+}
+
+function extractValidatedHttpsUrlFromLine(line) {
+  if (!line || typeof line !== 'string') return null;
+  const matches = line.matchAll(/https:\/\/[^\s"'<>)\]]+/gi);
+  for (const m of matches) {
+    const cleaned = m[0].replace(/[.,;]+$/, '');
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol === 'https:' && parsed.hostname) {
+        return parsed.href;
+      }
+    } catch {
+      // skip invalid URL token
+    }
+  }
+  return null;
+}
+
+const onboardingQueues = new Map();
+
+function onboardingLockPath(codexHome) {
+  return path.join(path.resolve(codexHome), '.codex-hub-onboarding.lock');
+}
+
+async function acquireOnboardingFileLock(
+  lockPath,
+  { timeoutMs = 15000, lockTtlMs = 45000, mode = 'onboarding', failFastOnBusy = false } = {},
+) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const owner = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() <= deadline) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        const meta = JSON.stringify({
+          pid: process.pid,
+          owner,
+          mode,
+          acquiredAtMs: Date.now(),
+          expiresAtMs: Date.now() + lockTtlMs,
+        });
+        fs.writeFileSync(fd, meta, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      let released = false;
+      let transferred = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          const raw = fs.readFileSync(lockPath, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (parsed?.owner === owner) {
+            tryAtomicReclaimStaleLock(lockPath, owner);
+          }
+        } catch {
+          // already removed
+        }
+      };
+      return {
+        owner,
+        lockPath,
+        release,
+        transfer: () => {
+          transferred = true;
+          return { owner, lockPath, release };
+        },
+        isTransferred: () => transferred,
+      };
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        let holder = null;
+        try {
+          const raw = fs.readFileSync(lockPath, 'utf8');
+          holder = JSON.parse(raw);
+          if (isLockMetadataStale(holder)) {
+            tryAtomicReclaimStaleLock(lockPath, holder.owner || null);
+            continue;
+          }
+        } catch {
+          const lst = safeStat(lockPath);
+          if (lst && Date.now() - lst.mtimeMs > 5000) {
+            tryAtomicReclaimStaleLock(lockPath, null);
+            continue;
+          }
+        }
+        if (failFastOnBusy || holder?.mode === 'oauth') {
+          const busyErr = new Error(
+            holder?.mode === 'oauth'
+              ? 'An OAuth login flow is currently active for this CODEX_HOME.'
+              : 'Another onboarding credential operation is currently active for this CODEX_HOME.',
+          );
+          busyErr.code = 'ERR_ONBOARDING_BUSY';
+          busyErr.holderMode = holder?.mode || 'onboarding';
+          busyErr.holderPid = holder?.pid || null;
+          throw busyErr;
+        }
+        await new Promise((r) => setTimeout(r, 35));
+        continue;
+      }
+      throw err;
+    }
+  }
+  const timeoutErr = new Error('Timed out waiting for Codex onboarding lock');
+  timeoutErr.code = 'ERR_ONBOARDING_BUSY';
+  throw timeoutErr;
+}
+
+async function withOnboardingLock(codexHome, asyncFn, opts = {}) {
+  const key = normalizePathForCompare(codexHome);
+  const prev = onboardingQueues.get(key) || Promise.resolve();
+  let releaseQueue;
+  const current = new Promise((resolve) => {
+    releaseQueue = resolve;
+  });
+  const chained = prev.catch(() => {}).then(() => current);
+  onboardingQueues.set(key, chained);
+
+  await prev.catch(() => {});
+  let fileLock = null;
+  try {
+    fileLock = await acquireOnboardingFileLock(onboardingLockPath(codexHome), opts);
+    return await asyncFn(fileLock);
+  } finally {
+    if (fileLock && !fileLock.isTransferred()) fileLock.release();
+    releaseQueue();
+    if (onboardingQueues.get(key) === chained) {
+      onboardingQueues.delete(key);
+    }
+  }
+}
+
+export function isOAuthLoginRunning() {
+  return Boolean(activeOAuthLogin && !activeOAuthLogin.exited);
+}
+
+export async function cancelOAuthLoginAsync(timeoutMs = 2000) {
+  const state = activeOAuthLogin;
+  if (!state || state.exited) {
+    return { cancelled: false, running: false };
+  }
+  try {
+    killProcessTree(state.child);
+  } catch {
+    // ignore
+  }
+  const waitMs = Math.max(0, Number(timeoutMs) || 0);
+  if (!state.exited && waitMs > 0 && state.exitPromise) {
+    await Promise.race([
+      state.exitPromise,
+      new Promise((resolve) => setTimeout(resolve, waitMs)),
+    ]);
+  }
+  if (state.exited) {
+    state.releaseLeaseLock?.();
+    if (activeOAuthLogin === state) {
+      activeOAuthLogin = null;
+    }
+  }
+  return { cancelled: true, exited: Boolean(state.exited) };
+}
+
+export async function startCodexOAuthLogin(options = {}) {
+  const effectiveCodexHome = getEffectiveCodexHome(options.codexHome);
+
+  if (
+    activeOAuthLogin &&
+    !activeOAuthLogin.exited &&
+    normalizePathForCompare(activeOAuthLogin.codexHome) ===
+      normalizePathForCompare(effectiveCodexHome)
+  ) {
+    return {
+      ok: true,
+      status: 'already-running',
+      authUrl: activeOAuthLogin.authUrl || null,
+    };
+  }
+
+  let spawnedState = null;
+  let earlyResult = null;
+  try {
+    earlyResult = await withOnboardingLock(
+      effectiveCodexHome,
+      async (fileLock) => {
+        if (
+          activeOAuthLogin &&
+          !activeOAuthLogin.exited &&
+          normalizePathForCompare(activeOAuthLogin.codexHome) ===
+            normalizePathForCompare(effectiveCodexHome)
+        ) {
+          return {
+            ok: true,
+            status: 'already-running',
+            authUrl: activeOAuthLogin.authUrl || null,
+          };
+        }
+
+        const bin = resolveCodexCliBinary();
+        if (!bin.path) {
+          return {
+            ok: false,
+            status: 400,
+            errorCode: 'CODEX_CLI_MISSING',
+            error: 'Headless codex-cli was not found.',
+            authUrl: null,
+          };
+        }
+
+        fs.mkdirSync(effectiveCodexHome, { recursive: true });
+
+        let child;
+        try {
+          child = spawnCodexProcess(bin, ['login'], {
+            cwd: effectiveCodexHome,
+            env: { ...process.env, CODEX_HOME: effectiveCodexHome },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            status: 500,
+            error: `Failed to launch codex login: ${err?.message || String(err)}`,
+            authUrl: null,
+          };
+        }
+
+        // P1-3: Transfer per-CODEX_HOME cross-process lease lock for the entire OAuth lifecycle
+        const leaseLock = fileLock.transfer();
+        const onProcessExit = () => leaseLock.release();
+        process.once('exit', onProcessExit);
+        const releaseLeaseLock = () => {
+          process.removeListener('exit', onProcessExit);
+          leaseLock.release();
+        };
+
+        let resolveExit;
+        const exitPromise = new Promise((resolve) => {
+          resolveExit = resolve;
+        });
+
+        const state = {
+          child,
+          codexHome: effectiveCodexHome,
+          authUrl: null,
+          exited: false,
+          exitCode: null,
+          timer: null,
+          exitPromise,
+          resolveExit,
+          notifyWaiter: null,
+          releaseLeaseLock,
+        };
+        activeOAuthLogin = state;
+        spawnedState = state;
+
+        const MAX_OAUTH_LINE = 65536;
+        const stdoutDec = new StringDecoder('utf8');
+        const stderrDec = new StringDecoder('utf8');
+        let stdoutLineBuf = '';
+        let stderrLineBuf = '';
+
+        const processCompleteLine = (line) => {
+          if (state.authUrl) return;
+          const url = extractValidatedHttpsUrlFromLine(line);
+          if (url) {
+            state.authUrl = url;
+            if (typeof state.notifyWaiter === 'function') state.notifyWaiter();
+          }
+        };
+
+        const feedStreamText = (streamName, text) => {
+          if (!text) return;
+          let buf = (streamName === 'stdout' ? stdoutLineBuf : stderrLineBuf) + text;
+          let nl;
+          while ((nl = buf.indexOf('\n')) !== -1) {
+            const completeLine = buf.slice(0, nl).replace(/\r$/, '');
+            buf = buf.slice(nl + 1);
+            processCompleteLine(completeLine);
+          }
+          if (buf.length > MAX_OAUTH_LINE) {
+            buf = buf.slice(-4096);
+          }
+          if (streamName === 'stdout') stdoutLineBuf = buf;
+          else stderrLineBuf = buf;
+        };
+
+        const unregister = registerActiveProcess({
+          child,
+          cancel: () => killProcessTree(child),
+        });
+
+        state.timer = setTimeout(() => {
+          if (!state.exited) {
+            killProcessTree(child);
+          }
+        }, OAUTH_LOGIN_TIMEOUT_MS);
+        state.timer.unref();
+
+        child.stdout?.on('data', (chunk) => feedStreamText('stdout', stdoutDec.write(chunk)));
+        child.stderr?.on('data', (chunk) => feedStreamText('stderr', stderrDec.write(chunk)));
+
+        const finishState = (code) => {
+          if (state.exited) return;
+          // Flush remaining decoder bytes and inspect any final line on stream close
+          feedStreamText('stdout', stdoutDec.end());
+          feedStreamText('stderr', stderrDec.end());
+          if (stdoutLineBuf) processCompleteLine(stdoutLineBuf.replace(/\r$/, ''));
+          if (stderrLineBuf) processCompleteLine(stderrLineBuf.replace(/\r$/, ''));
+          state.exited = true;
+          state.exitCode = typeof code === 'number' ? code : 1;
+          clearTimeout(state.timer);
+          unregister();
+          releaseLeaseLock();
+          if (activeOAuthLogin === state) activeOAuthLogin = null;
+          envStatusCache.clear();
+          if (typeof state.notifyWaiter === 'function') state.notifyWaiter();
+          state.resolveExit();
+        };
+
+        child.on('error', () => finishState(1));
+        child.on('close', (code) => finishState(code));
+
+        return null;
+      },
+      {
+        mode: 'oauth',
+        lockTtlMs: OAUTH_LOGIN_TIMEOUT_MS + 30_000,
+        failFastOnBusy: true,
+      },
+    );
+  } catch (err) {
+    if (err && err.code === 'ERR_ONBOARDING_BUSY') {
+      return {
+        ok: false,
+        status: 409,
+        errorCode: 'ERR_ONBOARDING_BUSY',
+        error: err.message || 'An OAuth login or credential update is already active for this CODEX_HOME.',
+        authUrl: null,
+      };
+    }
+    throw err;
+  }
+
+  if (earlyResult) return earlyResult;
+  const state = spawnedState;
+
+  const waitMs = Math.min(1500, Math.max(50, Number(options.waitMs ?? 1500)));
+  if (!state.authUrl && !state.exited) {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        state.notifyWaiter = null;
+        resolve();
+      };
+      state.notifyWaiter = finish;
+      const t = setTimeout(finish, waitMs);
+      t.unref();
+    });
+  }
+
+  if (state.exited) {
+    if (state.exitCode === 0) {
+      return {
+        ok: true,
+        status: 'completed',
+        authUrl: state.authUrl || null,
+      };
+    }
+    return {
+      ok: false,
+      status: 'failed',
+      exitCode: state.exitCode,
+      error: `codex login exited with code ${state.exitCode}`,
+      authUrl: state.authUrl || null,
+    };
+  }
+
+  return {
+    ok: true,
+    status: 'started',
+    authUrl: state.authUrl || null,
+  };
+}
+
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+}
+
+function validateOnboardingApiKey(apiKey) {
+  if (typeof apiKey !== 'string') {
+    return { ok: false, error: 'API key must be a non-empty string.' };
+  }
+  const trimmed = apiKey.trim();
+  if (!trimmed || trimmed.length > 512) {
+    return { ok: false, error: 'API key must be between 1 and 512 characters.' };
+  }
+  if (/[\x00-\x1f\x7f]/.test(apiKey)) {
+    return { ok: false, error: 'API key must not contain newlines or control characters.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function validateOnboardingModel(model) {
+  if (model === undefined || model === null || model === '') {
+    return { ok: true, value: null };
+  }
+  if (typeof model !== 'string') {
+    return { ok: false, error: 'Model must be a string.' };
+  }
+  const trimmed = model.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!CONFIG_MODEL_RE.test(trimmed)) {
+    return {
+      ok: false,
+      error: 'Model must match /^[a-zA-Z0-9._:-]{1,80}$/ with no whitespace or control characters.',
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function validateOnboardingBaseUrl(baseUrl) {
+  if (baseUrl === undefined || baseUrl === null || baseUrl === '') {
+    return { ok: true, value: null };
+  }
+  if (typeof baseUrl !== 'string') {
+    return { ok: false, error: 'Base URL must be a string.' };
+  }
+  if (/[\s"'\\\x00-\x1f\x7f]/.test(baseUrl)) {
+    return {
+      ok: false,
+      error: 'Base URL must not contain whitespace, quotes, backslashes, or control characters.',
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return { ok: false, error: 'Base URL must be a valid https:// (or loopback http://) URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Base URL protocol must be https: (or http: for loopback only).' };
+  }
+  if (!parsed.hostname || parsed.username || parsed.password) {
+    return { ok: false, error: 'Base URL must have a valid host and no embedded credentials.' };
+  }
+  // P1-3: Enforce HTTPS for all non-loopback hosts
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      error:
+        'Non-loopback Base URL must use https:// (http:// is permitted only for localhost, 127.0.0.1, or [::1]).',
+    };
+  }
+  return { ok: true, value: baseUrl };
+}
+
+function snapshotFileFingerprint(filePath) {
+  const st = safeStat(filePath);
+  if (!st || !st.isFile()) {
+    return { exists: false, sha256: null, size: 0, mtimeMs: 0 };
+  }
+  try {
+    const buf = fs.readFileSync(filePath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    return { exists: true, sha256, size: st.size, mtimeMs: st.mtimeMs };
+  } catch {
+    return { exists: true, sha256: null, size: st.size, mtimeMs: st.mtimeMs };
+  }
+}
+
+function writeFileExclusiveRestricted(targetPath, content) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  fs.writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+  try {
+    if (process.platform !== 'win32') fs.chmodSync(targetPath, 0o600);
+  } catch {
+    // best-effort on POSIX
+  }
+}
+
+function writeFileAtomicRestricted(targetPath, content) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmpPath, targetPath);
+      try {
+        if (process.platform !== 'win32') fs.chmodSync(targetPath, 0o600);
+      } catch {
+        // best-effort on POSIX
+      }
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+        sleepSyncMs(25 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    // ignore
+  }
+  throw lastErr;
+}
+
+function runCodexLoginWithApiKey(bin, apiKey, effectiveCodexHome, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnCodexProcess(bin, ['login', '--with-api-key'], {
+        cwd: effectiveCodexHome,
+        env: { ...process.env, CODEX_HOME: effectiveCodexHome },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({ ok: false, exitCode: 1, timedOut: false, error: err?.message || 'spawn failed' });
+      return;
+    }
+
+    let timedOut = false;
+    let settled = false;
+    let killGraceTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      unregister();
+    };
+
+    const settleOnce = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const unregister = registerActiveProcess({
+      child,
+      cancel: () => killProcessTree(child),
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      killGraceTimer = setTimeout(() => {
+        try {
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {
+          // ignore
+        }
+        settleOnce({ ok: false, exitCode: 124, timedOut: true, error: 'codex login timed out' });
+      }, KILL_GRACE_MS);
+      killGraceTimer.unref();
+    }, timeoutMs);
+
+    // Drain stdout/stderr without retaining raw output that could ever echo sensitive data
+    child.stdout?.resume();
+    child.stderr?.resume();
+
+    child.on('error', () => {
+      settleOnce({ ok: false, exitCode: 1, timedOut, error: 'Failed to execute codex login' });
+    });
+
+    child.on('close', (code) => {
+      const exitCode = timedOut ? 124 : (typeof code === 'number' ? code : 1);
+      settleOnce({
+        ok: !timedOut && exitCode === 0,
+        exitCode,
+        timedOut,
+        error: exitCode === 0 ? null : `codex login --with-api-key exited with code ${exitCode}`,
+      });
+    });
+
+    try {
+      child.stdin?.on('error', () => {
+        // ignore EPIPE
+      });
+      child.stdin?.end(`${apiKey}\n`, 'utf8');
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export async function configureCodexApiKey({
+  apiKey,
+  baseUrl,
+  model,
+  overwriteConfig = false,
+  codexHome,
+} = {}) {
+  // Strict validation — NEVER echo apiKey in errors, logs, or return payloads!
+  const keyCheck = validateOnboardingApiKey(apiKey);
+  if (!keyCheck.ok) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: 'ERR_INVALID_API_KEY',
+      error: keyCheck.error,
+      credentialsUpdated: false,
+      configUpdated: false,
+    };
+  }
+  const modelCheck = validateOnboardingModel(model);
+  if (!modelCheck.ok) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: 'ERR_INVALID_MODEL',
+      error: modelCheck.error,
+      credentialsUpdated: false,
+      configUpdated: false,
+    };
+  }
+  const urlCheck = validateOnboardingBaseUrl(baseUrl);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: 'ERR_INVALID_BASE_URL',
+      error: urlCheck.error,
+      credentialsUpdated: false,
+      configUpdated: false,
+    };
+  }
+
+  const effectiveCodexHome = getEffectiveCodexHome(codexHome);
+  const configPath = path.join(effectiveCodexHome, 'config.toml');
+
+  try {
+    return await withOnboardingLock(
+      effectiveCodexHome,
+      async () => {
+        if (
+          activeOAuthLogin &&
+          !activeOAuthLogin.exited &&
+          normalizePathForCompare(activeOAuthLogin.codexHome) ===
+            normalizePathForCompare(effectiveCodexHome)
+        ) {
+          return {
+            ok: false,
+            status: 409,
+            errorCode: 'ERR_ONBOARDING_BUSY',
+            error: 'An OAuth login flow is currently active for this CODEX_HOME.',
+            credentialsUpdated: false,
+            configUpdated: false,
+          };
+        }
+
+    const preFingerprint = snapshotFileFingerprint(configPath);
+
+    // Refuse overwriting an existing config.toml when baseUrl is given and overwriteConfig !== true,
+    // BEFORE running `codex login` or writing anything!
+    if (urlCheck.value && preFingerprint.exists && overwriteConfig !== true) {
+      return {
+        ok: false,
+        status: 409,
+        errorCode: 'ERR_CONFIG_EXISTS',
+        error: 'config.toml already exists; confirm overwrite or edit manually.',
+        credentialsUpdated: false,
+        configUpdated: false,
+      };
+    }
+
+    const bin = resolveCodexCliBinary();
+    if (!bin.path) {
+      return {
+        ok: false,
+        status: 400,
+        errorCode: 'CODEX_CLI_MISSING',
+        error: 'Headless codex-cli was not found.',
+        credentialsUpdated: false,
+        configUpdated: false,
+      };
+    }
+
+    fs.mkdirSync(effectiveCodexHome, { recursive: true });
+
+    const loginRes = await runCodexLoginWithApiKey(bin, keyCheck.value, effectiveCodexHome, 15000);
+    if (!loginRes.ok) {
+      return {
+        ok: false,
+        status: 400,
+        errorCode: 'ERR_API_KEY_LOGIN_FAILED',
+        error: loginRes.error || 'codex login --with-api-key failed.',
+        credentialsUpdated: false,
+        configUpdated: false,
+      };
+    }
+
+    // Credentials succeeded; now apply config.toml atomically under the onboarding lock
+    let configUpdated = false;
+
+    if (urlCheck.value || (modelCheck.value && !preFingerprint.exists)) {
+      let tomlContent;
+      if (urlCheck.value) {
+        const tomlLines = ['# Configured by Codex Hub onboarding'];
+        if (modelCheck.value) {
+          tomlLines.push(`model = ${JSON.stringify(modelCheck.value)}`);
+        }
+        tomlLines.push('model_provider = "custom"');
+        tomlLines.push('');
+        tomlLines.push('[model_providers.custom]');
+        tomlLines.push('name = "Custom OpenAI Compatible"');
+        tomlLines.push(`base_url = ${JSON.stringify(urlCheck.value)}`);
+        tomlLines.push('wire_api = "responses"');
+        tomlLines.push('requires_openai_auth = true');
+        tomlLines.push('');
+        tomlContent = tomlLines.join('\n');
+      } else {
+        tomlContent = [
+          '# Configured by Codex Hub onboarding',
+          `model = ${JSON.stringify(modelCheck.value)}`,
+          '',
+        ].join('\n');
+      }
+
+      if (overwriteConfig !== true) {
+        // Atomic kernel create-if-not-exists (flag: 'wx') — prevents TOCTOU overwrite!
+        try {
+          writeFileExclusiveRestricted(configPath, tomlContent);
+          configUpdated = true;
+        } catch (err) {
+          if (err && err.code === 'EEXIST') {
+            envStatusCache.clear();
+            return {
+              ok: false,
+              status: 409,
+              errorCode: 'ERR_CONFIG_EXISTS',
+              error: 'config.toml was created concurrently before write completed.',
+              credentialsUpdated: true,
+              configUpdated: false,
+            };
+          }
+          throw err;
+        }
+      } else {
+        // Compare-and-swap check against pre-login fingerprint before replacing existing config.toml
+        const curFingerprint = snapshotFileFingerprint(configPath);
+        const changedMidLogin =
+          preFingerprint.exists !== curFingerprint.exists ||
+          preFingerprint.sha256 !== curFingerprint.sha256 ||
+          preFingerprint.mtimeMs !== curFingerprint.mtimeMs;
+        if (changedMidLogin) {
+          envStatusCache.clear();
+          return {
+            ok: false,
+            status: 409,
+            errorCode: 'ERR_CONFIG_CONCURRENT_MODIFY',
+            error: 'config.toml changed concurrently during login; retry with fresh confirmation.',
+            credentialsUpdated: true,
+            configUpdated: false,
+          };
+        }
+        writeFileAtomicRestricted(configPath, tomlContent);
+        configUpdated = true;
+      }
+    }
+
+    envStatusCache.clear();
+    const setupStatus = inspectCodexEnvironment({ force: true, codexHome: effectiveCodexHome });
+      return {
+        ok: true,
+        credentialsUpdated: true,
+        configUpdated,
+        setupStatus,
+      };
+    },
+    { mode: 'api-key', timeoutMs: 15000 },
+  );
+  } catch (err) {
+    if (err && err.code === 'ERR_ONBOARDING_BUSY') {
+      return {
+        ok: false,
+        status: 409,
+        errorCode: 'ERR_ONBOARDING_BUSY',
+        error: err.message || 'An OAuth login or credential update is currently active for this CODEX_HOME.',
+        credentialsUpdated: false,
+        configUpdated: false,
+      };
+    }
+    throw err;
+  }
+}
+
+function checkDirectoryWritableReadOnly(targetDir) {
+  let cur = path.resolve(targetDir);
+  while (true) {
+    const st = safeStat(cur);
+    if (st) {
+      if (!st.isDirectory()) {
+        return { ok: false, checkedPath: cur, exists: cur === path.resolve(targetDir), error: `Not a directory: ${cur}` };
+      }
+      try {
+        fs.accessSync(cur, fs.constants.W_OK);
+        return {
+          ok: true,
+          checkedPath: cur,
+          exists: normalizePathForCompare(cur) === normalizePathForCompare(targetDir),
+          error: null,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          checkedPath: cur,
+          exists: normalizePathForCompare(cur) === normalizePathForCompare(targetDir),
+          error: err?.message || 'Directory is not writable',
+        };
+      }
+    }
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) {
+      return { ok: false, checkedPath: cur, exists: false, error: 'No existing ancestor directory' };
+    }
+    cur = parent;
+  }
+}
+
+export async function runCodexDoctor() {
+  const effectiveCodexHome = getEffectiveCodexHome();
+  const bin = resolveCodexCliBinary({ noCache: true });
+  let version = '';
+  let startupMs = null;
+  let versionOk = false;
+  let loginStatus = 'unknown';
+  let loggedIn = false;
+
+  if (bin.path) {
+    const vRes = execCodexSync(bin, ['--version'], 10000);
+    versionOk = vRes.ok;
+    version = vRes.stdout || vRes.stderr;
+    startupMs = vRes.durationMs;
+
+    const lRes = execCodexSync(bin, ['login', 'status'], 10000, {
+      env: { ...process.env, CODEX_HOME: effectiveCodexHome },
+    });
+    // P1-2: Strictly map to fixed allowlisted enum — NEVER forward raw CLI auth text!
+    loginStatus = classifyLoginStatusEnum(lRes.ok, `${lRes.stdout}\n${lRes.stderr}`);
+    loggedIn = lRes.ok;
+  }
+
+  const setupStatus = inspectCodexEnvironment({ force: true, codexHome: effectiveCodexHome });
+  const nativeRes = readNativeThreadsMap();
+  let activeThreadCount = 0;
+  if (nativeRes.status === 'ok') {
+    for (const row of nativeRes.threads.values()) {
+      if (Number(row.archived) === 0) activeThreadCount++;
+    }
+  }
+  const sqlite = {
+    ok: nativeRes.status === 'ok',
+    status: nativeRes.status,
+    path: nativeRes.dbPath,
+    threadCount: nativeRes.threads.size,
+    activeThreadCount,
+    error: nativeRes.error,
+  };
+
+  // P1-6: Strictly read-only writability check via fs.accessSync — ZERO probe file creation/deletion!
+  const writeCheck = checkDirectoryWritableReadOnly(BINDINGS_DIR);
+  const bindingsDir = {
+    ok: writeCheck.ok,
+    path: BINDINGS_DIR,
+    exists: writeCheck.exists,
+    checkedPath: writeCheck.checkedPath,
+    error: writeCheck.error,
+  };
+
+  const ok = Boolean(
+    bin.path && versionOk && (loggedIn || setupStatus.ready) && sqlite.ok && bindingsDir.ok,
+  );
+  return {
+    ok,
+    nodeVersion: process.version,
+    nodeSqliteAvailable: typeof DatabaseSync === 'function',
+    codex: {
+      path: bin.path,
+      launcherPath: bin.launcherPath,
+      launchMode: bin.launchMode,
+      source: bin.source,
+      isCmd: false,
+      version,
+      startupMs,
+      loginStatus,
+      loggedIn,
+      ...(bin.error ? { error: bin.error } : {}),
+    },
+    setupStatus,
+    sqlite,
+    bindingsDir,
+    dataDir: DATA_DIR,
+    codexHome: effectiveCodexHome,
+  };
+}
+
+// ============================================================================
+// Rollout JSONL Parsing (Bounded, Honest Truncation, mtime+size Cache)
+// ============================================================================
+
+function truncateText(text, maxChars = MAX_ROLLOUT_MSG_CHARS) {
+  if (typeof text !== 'string') return '';
+  if (text.length <= maxChars) return text;
+  return text.slice(0, maxChars) + '\n...[truncated]';
+}
+
+function computeCacheHitRate(inputTokens, cachedInputTokens) {
+  const inp = Number(inputTokens) || 0;
+  const cached = Number(cachedInputTokens) || 0;
+  if (inp <= 0 || cached <= 0) return 0;
+  return Math.min(100, Math.round((cached / inp) * 1000) / 10);
+}
+
+function makeUsageObj(inputTokens = 0, cachedInputTokens = 0, outputTokens = 0, extra = {}) {
+  const inp = Math.max(0, Number(inputTokens) || 0);
+  const cached = Math.max(0, Number(cachedInputTokens) || 0);
+  const out = Math.max(0, Number(outputTokens) || 0);
+  return {
+    inputTokens: inp,
+    cachedInputTokens: cached,
+    outputTokens: out,
+    cacheHitRate: computeCacheHitRate(inp, cached),
+    ...extra,
+  };
+}
+
+function extractMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts = [];
+  for (const item of content) {
+    if (!item) continue;
+    if (typeof item === 'string') parts.push(item);
+    else if (typeof item.text === 'string') parts.push(item.text);
+  }
+  return parts.join('\n').trim();
+}
+
+function isInjectedUserMessage(text) {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return true;
+  return INJECTED_USER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+function toIsoFromTimestamp(ts) {
+  if (!ts) return null;
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  }
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    const ms = ts > 1e12 ? ts : ts * 1000;
+    return new Date(ms).toISOString();
+  }
+  return null;
+}
+
+export function parseRolloutDetails(rolloutPath) {
+  const emptyUsage = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0,
+    cacheHitRate: 0,
+  };
+  if (!rolloutPath || typeof rolloutPath !== 'string') {
+    return {
+      exists: false,
+      truncated: false,
+      fileSizeBytes: 0,
+      turns: [],
+      usage: emptyUsage,
+      lastUsage: null,
+      totalLines: 0,
+    };
+  }
+
+  let actualPath = stripWinLongPrefix(rolloutPath);
+  if (!safeFileExists(actualPath)) {
+    if (safeFileExists(rolloutPath)) actualPath = rolloutPath;
+    else {
+      return {
+        exists: false,
+        truncated: false,
+        fileSizeBytes: 0,
+        turns: [],
+        usage: emptyUsage,
+        lastUsage: null,
+        totalLines: 0,
+      };
+    }
+  }
+
+  const st = safeStat(actualPath);
+  if (!st || !st.isFile()) {
+    return {
+      exists: false,
+      truncated: false,
+      fileSizeBytes: 0,
+      turns: [],
+      usage: emptyUsage,
+      lastUsage: null,
+      totalLines: 0,
+    };
+  }
+
+  const cacheKey = `${actualPath}:${st.size}:${st.mtimeMs}`;
+  const cached = rolloutCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  // For >32 MiB rollouts: NEVER stitch head + tail into fake contiguous turns!
+  // Read ONLY the tail window to extract latest cumulative token_count and report truncated: true honestly.
+  if (st.size > MAX_ROLLOUT_READ_BYTES) {
+    let tailText = '';
+    try {
+      const fd = fs.openSync(actualPath, 'r');
+      try {
+        const readLen = Math.min(st.size, ROLLOUT_TRUNCATED_TAIL_BYTES);
+        const buf = Buffer.alloc(readLen);
+        const bytesRead = fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+        tailText = buf.subarray(0, bytesRead).toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return {
+        exists: false,
+        truncated: true,
+        fileSizeBytes: st.size,
+        turns: [],
+        usage: emptyUsage,
+        lastUsage: null,
+        totalLines: 0,
+      };
+    }
+
+    const firstNl = tailText.indexOf('\n');
+    const cleanTail = firstNl !== -1 ? tailText.slice(firstNl + 1) : '';
+    let lastTotalTokenUsage = null;
+    let lastSingleTokenUsage = null;
+    let parsedTailLines = 0;
+
+    for (const rawLine of cleanTail.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line[0] !== '{') continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+        parsedTailLines++;
+      } catch {
+        continue;
+      }
+      if (obj.type === 'event_msg' && obj.payload?.type === 'token_count' && obj.payload.info) {
+        if (obj.payload.info.total_token_usage) {
+          lastTotalTokenUsage = obj.payload.info.total_token_usage;
+        }
+        if (obj.payload.info.last_token_usage) {
+          lastSingleTokenUsage = obj.payload.info.last_token_usage;
+        }
+      }
+    }
+
+    const usage = lastTotalTokenUsage
+      ? makeUsageObj(
+          lastTotalTokenUsage.input_tokens,
+          lastTotalTokenUsage.cached_input_tokens,
+          lastTotalTokenUsage.output_tokens,
+          {
+            reasoningOutputTokens: Number(lastTotalTokenUsage.reasoning_output_tokens) || 0,
+            totalTokens:
+              Number(lastTotalTokenUsage.total_tokens) ||
+              (Number(lastTotalTokenUsage.input_tokens) || 0) +
+                (Number(lastTotalTokenUsage.output_tokens) || 0),
+          },
+        )
+      : emptyUsage;
+
+    const lastUsage = lastSingleTokenUsage
+      ? makeUsageObj(
+          lastSingleTokenUsage.input_tokens,
+          lastSingleTokenUsage.cached_input_tokens,
+          lastSingleTokenUsage.output_tokens,
+        )
+      : null;
+
+    const truncResult = {
+      exists: true,
+      truncated: true,
+      fileSizeBytes: st.size,
+      turns: [],
+      usage,
+      lastUsage,
+      totalLines: parsedTailLines,
+    };
+    storeRolloutCache(cacheKey, truncResult);
+    return truncResult;
+  }
+
+  let content = '';
+  try {
+    content = fs.readFileSync(actualPath, 'utf8');
+  } catch {
+    return {
+      exists: false,
+      truncated: false,
+      fileSizeBytes: st.size,
+      turns: [],
+      usage: emptyUsage,
+      lastUsage: null,
+      totalLines: 0,
+    };
+  }
+
+  const lines = content.split(/\r?\n/);
+  const turns = [];
+  let currentTurn = null;
+  let lastTotalTokenUsage = null;
+  let lastSingleTokenUsage = null;
+  let prevTurnTotals = { input: 0, cached: 0, output: 0 };
+  let recordSum = { input: 0, cached: 0, output: 0, reasoning: 0, total: 0 };
+
+  const ensureTurn = (ts, turnId = null) => {
+    if (!currentTurn) {
+      currentTurn = {
+        turnIndex: turns.length + 1,
+        turnId,
+        prompt: '',
+        response: '',
+        startedAt: toIsoFromTimestamp(ts),
+        completedAt: null,
+        durationMs: null,
+        usage: null,
+        _recUsage: { input: 0, cached: 0, output: 0 },
+      };
+    } else if (turnId && !currentTurn.turnId) {
+      currentTurn.turnId = turnId;
+    }
+    return currentTurn;
+  };
+
+  const finalizeTurn = (ts, durationMs) => {
+    if (!currentTurn) return;
+    if (ts && !currentTurn.completedAt) currentTurn.completedAt = toIsoFromTimestamp(ts);
+    if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
+      currentTurn.durationMs = durationMs;
+    }
+
+    if (lastTotalTokenUsage) {
+      const dIn = Math.max(0, (Number(lastTotalTokenUsage.input_tokens) || 0) - prevTurnTotals.input);
+      const dCached = Math.max(
+        0,
+        (Number(lastTotalTokenUsage.cached_input_tokens) || 0) - prevTurnTotals.cached,
+      );
+      const dOut = Math.max(
+        0,
+        (Number(lastTotalTokenUsage.output_tokens) || 0) - prevTurnTotals.output,
+      );
+      if (dIn > 0 || dOut > 0) {
+        currentTurn.usage = makeUsageObj(dIn, dCached, dOut);
+      } else if (currentTurn._recUsage.input > 0 || currentTurn._recUsage.output > 0) {
+        currentTurn.usage = makeUsageObj(
+          currentTurn._recUsage.input,
+          currentTurn._recUsage.cached,
+          currentTurn._recUsage.output,
+        );
+      }
+      prevTurnTotals = {
+        input: Number(lastTotalTokenUsage.input_tokens) || prevTurnTotals.input,
+        cached: Number(lastTotalTokenUsage.cached_input_tokens) || prevTurnTotals.cached,
+        output: Number(lastTotalTokenUsage.output_tokens) || prevTurnTotals.output,
+      };
+    } else if (currentTurn._recUsage.input > 0 || currentTurn._recUsage.output > 0) {
+      currentTurn.usage = makeUsageObj(
+        currentTurn._recUsage.input,
+        currentTurn._recUsage.cached,
+        currentTurn._recUsage.output,
+      );
+    }
+
+    if (currentTurn.prompt || currentTurn.response) {
+      turns.push({
+        turnIndex: turns.length + 1,
+        turnId: currentTurn.turnId || null,
+        prompt: truncateText(currentTurn.prompt),
+        response: truncateText(currentTurn.response),
+        startedAt: currentTurn.startedAt,
+        completedAt: currentTurn.completedAt,
+        durationMs: currentTurn.durationMs,
+        usage: currentTurn.usage,
+      });
+    }
+    currentTurn = null;
+  };
+
+  let parsedCount = 0;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line[0] !== '{') continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+      parsedCount++;
+    } catch {
+      continue;
+    }
+
+    const type = obj.type;
+    const payload = obj.payload || {};
+
+    if (type === 'event_msg') {
+      if (payload.type === 'task_started') {
+        if (currentTurn && (currentTurn.prompt || currentTurn.response)) {
+          finalizeTurn(obj.timestamp, null);
+        }
+        currentTurn = {
+          turnIndex: turns.length + 1,
+          turnId: payload.turn_id || payload.root_turn_id || null,
+          prompt: '',
+          response: '',
+          startedAt: toIsoFromTimestamp(payload.started_at || obj.timestamp),
+          completedAt: null,
+          durationMs: null,
+          usage: null,
+          _recUsage: { input: 0, cached: 0, output: 0 },
+        };
+      } else if (payload.type === 'user_message') {
+        const txt = String(payload.message || payload.text || '').trim();
+        if (txt && !isInjectedUserMessage(txt)) {
+          const t = ensureTurn(obj.timestamp);
+          t.prompt = txt;
+        }
+      } else if (payload.type === 'agent_message') {
+        const txt = String(payload.message || payload.text || '').trim();
+        if (txt) {
+          const t = ensureTurn(obj.timestamp);
+          t.response = txt;
+        }
+      } else if (payload.type === 'token_count' && payload.info) {
+        if (payload.info.total_token_usage) {
+          lastTotalTokenUsage = payload.info.total_token_usage;
+        }
+        if (payload.info.last_token_usage) {
+          lastSingleTokenUsage = payload.info.last_token_usage;
+        }
+      } else if (payload.type === 'task_complete') {
+        const t = ensureTurn(obj.timestamp, payload.turn_id || payload.root_turn_id || null);
+        if (typeof payload.last_agent_message === 'string' && payload.last_agent_message.trim()) {
+          t.response = payload.last_agent_message.trim();
+        }
+        if (payload.started_at && !t.startedAt) {
+          t.startedAt = toIsoFromTimestamp(payload.started_at);
+        }
+        const completed = toIsoFromTimestamp(payload.completed_at || obj.timestamp);
+        finalizeTurn(
+          completed,
+          typeof payload.duration_ms === 'number' ? payload.duration_ms : null,
+        );
+      }
+    } else if (type === 'token_usage_record' && payload.usage) {
+      const u = payload.usage;
+      const inp = Number(u.input_tokens) || 0;
+      const cached = Number(u.cached_input_tokens) || 0;
+      const out = Number(u.output_tokens) || 0;
+      const reas = Number(u.reasoning_output_tokens) || 0;
+      const tot = Number(u.total_tokens) || inp + out;
+      recordSum.input += inp;
+      recordSum.cached += cached;
+      recordSum.output += out;
+      recordSum.reasoning += reas;
+      recordSum.total += tot;
+      if (currentTurn) {
+        currentTurn._recUsage.input += inp;
+        currentTurn._recUsage.cached += cached;
+        currentTurn._recUsage.output += out;
+      }
+    } else if (type === 'response_item' && payload.type === 'message') {
+      const txt = extractMessageText(payload.content);
+      if (!txt) continue;
+      if (payload.role === 'user') {
+        if (!isInjectedUserMessage(txt)) {
+          const t = ensureTurn(obj.timestamp);
+          if (!t.prompt) t.prompt = txt;
+        }
+      } else if (payload.role === 'assistant') {
+        const t = ensureTurn(obj.timestamp);
+        t.response = txt;
+      }
+    }
+  }
+
+  if (currentTurn && (currentTurn.prompt || currentTurn.response)) {
+    finalizeTurn(null, null);
+  }
+
+  let usage;
+  if (lastTotalTokenUsage) {
+    const inp = Number(lastTotalTokenUsage.input_tokens) || 0;
+    const cached = Number(lastTotalTokenUsage.cached_input_tokens) || 0;
+    const out = Number(lastTotalTokenUsage.output_tokens) || 0;
+    const reas = Number(lastTotalTokenUsage.reasoning_output_tokens) || 0;
+    const tot = Number(lastTotalTokenUsage.total_tokens) || inp + out;
+    usage = makeUsageObj(inp, cached, out, {
+      reasoningOutputTokens: reas,
+      totalTokens: tot,
+    });
+  } else {
+    usage = makeUsageObj(recordSum.input, recordSum.cached, recordSum.output, {
+      reasoningOutputTokens: recordSum.reasoning,
+      totalTokens: recordSum.total,
+    });
+  }
+
+  const lastUsage = lastSingleTokenUsage
+    ? makeUsageObj(
+        lastSingleTokenUsage.input_tokens,
+        lastSingleTokenUsage.cached_input_tokens,
+        lastSingleTokenUsage.output_tokens,
+      )
+    : null;
+
+  const parsed = {
+    exists: true,
+    truncated: false,
+    fileSizeBytes: st.size,
+    turns,
+    usage,
+    lastUsage,
+    totalLines: parsedCount,
+  };
+  storeRolloutCache(cacheKey, parsed);
+  return parsed;
+}
+
+function storeRolloutCache(key, value) {
+  if (rolloutCache.size >= MAX_ROLLOUT_CACHE_ENTRIES) {
+    const oldestKey = rolloutCache.keys().next().value;
+    if (oldestKey !== undefined) rolloutCache.delete(oldestKey);
+  }
+  rolloutCache.set(key, value);
+}
+
+// ============================================================================
+// Antigravity Conversation Metadata Resolution (P2-16: NO ListConversations Guessing)
+// ============================================================================
+
+async function callConversationService(method, body, timeoutMs = 1500) {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  if (!addr) return null;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  const headers = {
+    'Content-Type': 'application/json',
+    'Connect-Protocol-Version': '1',
+  };
+  if (csrf) {
+    headers['x-antigravity-csrf-token'] = csrf;
+    headers['x-codeium-csrf-token'] = csrf;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`http://${addr}/product.v1.ConversationService/${method}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body || {}),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pickConversationTitle(conv) {
+  if (!conv) return '';
+  return String(conv.annotations?.title || conv.state?.summary || '').trim();
+}
+
+const AGY_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+const AGY_CONV_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_CALLER_KINDS = new Set(['main', 'swarm', 'subagent', 'unknown', 'unbound']);
+
+function sanitizeCallerRole(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 48);
+}
+
+function readJsonFileBounded(filePath, maxBytes = 256 * 1024) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function resolveAgyCallerInfo({
+  agyConversationId,
+  agyRootConversationId,
+  parentConversationId = '',
+  brainDir = AGY_BRAIN_DIR,
+} = {}) {
+  const convId = typeof agyConversationId === 'string' ? agyConversationId.trim() : '';
+  const rootId = typeof agyRootConversationId === 'string' ? agyRootConversationId.trim() : '';
+  const parentId = typeof parentConversationId === 'string' ? parentConversationId.trim() : '';
+
+  if (!convId || convId === 'unbound') {
+    return { callerKind: 'unbound', callerRole: '' };
+  }
+
+  const isChild =
+    Boolean(parentId && parentId !== convId) ||
+    Boolean(rootId && rootId !== 'unbound' && rootId !== convId);
+
+  if (!isChild) {
+    return { callerKind: 'main', callerRole: '' };
+  }
+
+  const effectiveRoot = rootId && rootId !== 'unbound' ? rootId : parentId;
+  if (AGY_CONV_UUID_RE.test(convId) && AGY_CONV_UUID_RE.test(effectiveRoot)) {
+    const rootSysDir = path.join(brainDir, effectiveRoot, '.system_generated');
+
+    // 1. Check /swarm roster (members.json) first
+    const membersDoc = readJsonFileBounded(path.join(rootSysDir, 'swarm', 'members.json'));
+    if (membersDoc && membersDoc.members && typeof membersDoc.members === 'object') {
+      for (const [memberName, memberInfo] of Object.entries(membersDoc.members)) {
+        if (
+          memberInfo &&
+          typeof memberInfo === 'object' &&
+          String(memberInfo.conversation_id || '').trim().toLowerCase() === convId.toLowerCase()
+        ) {
+          return { callerKind: 'swarm', callerRole: sanitizeCallerRole(memberName) };
+        }
+      }
+    }
+
+    // 2. Check subagent descriptor JSON under parent (if nested) then root
+    const candidateSubPaths = [path.join(rootSysDir, 'subagents', `${convId}.json`)];
+    if (parentId && parentId !== effectiveRoot && AGY_CONV_UUID_RE.test(parentId)) {
+      candidateSubPaths.unshift(
+        path.join(brainDir, parentId, '.system_generated', 'subagents', `${convId}.json`),
+      );
+    }
+    for (const subPath of candidateSubPaths) {
+      const subDoc = readJsonFileBounded(subPath);
+      const desc = subDoc?.subagentDescriptor;
+      if (desc && typeof desc === 'object') {
+        const rawRole = sanitizeCallerRole(desc.role || '');
+        const rawType = sanitizeCallerRole(desc.typeName || '');
+        const swarmRoleMatch = rawRole.match(/^Swarm Worker\s*\(([^)]+)\)$/i);
+        if (swarmRoleMatch) {
+          return { callerKind: 'swarm', callerRole: sanitizeCallerRole(swarmRoleMatch[1]) };
+        }
+        if (rawType.toLowerCase() === 'worker' && /^swarm\b/i.test(rawRole)) {
+          return { callerKind: 'swarm', callerRole: rawRole };
+        }
+        return { callerKind: 'subagent', callerRole: rawRole || rawType };
+      }
+    }
+  }
+
+  return { callerKind: 'subagent', callerRole: '' };
+}
+
+export async function resolveAgyConversationMeta(explicitConvId) {
+  const explicit =
+    typeof explicitConvId === 'string' && explicitConvId.trim() ? explicitConvId.trim() : '';
+  const envConv =
+    typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
+    process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+      ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+      : '';
+  const candidateId = explicit || envConv;
+
+  // P2-16: Never guess another active conversation via ListConversations when ID is absent.
+  if (!candidateId) {
+    return {
+      rootConversationId: 'unbound',
+      parentConversationId: '',
+      title: '',
+      callerKind: 'unbound',
+      callerRole: '',
+    };
+  }
+
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS) {
+    return {
+      rootConversationId: candidateId,
+      parentConversationId: '',
+      title: '',
+      callerKind: 'unknown',
+      callerRole: '',
+    };
+  }
+
+  const conv = await callConversationService('GetConversation', {
+    conversationId: candidateId,
+  });
+  if (!conv) {
+    return {
+      rootConversationId: candidateId,
+      parentConversationId: '',
+      title: '',
+      callerKind: 'unknown',
+      callerRole: '',
+    };
+  }
+  const rootId = conv.metadata?.rootConversationId || conv.id || candidateId;
+  const parentId = String(conv.metadata?.parentConversationId || '').trim();
+  const caller = resolveAgyCallerInfo({
+    agyConversationId: candidateId,
+    agyRootConversationId: rootId,
+    parentConversationId: parentId,
+  });
+  let title = pickConversationTitle(conv);
+  if (rootId && rootId !== candidateId) {
+    const rootConv = await callConversationService('GetConversation', {
+      conversationId: rootId,
+    });
+    if (rootConv) {
+      title = pickConversationTitle(rootConv) || title;
+    }
+  }
+  return {
+    rootConversationId: rootId,
+    parentConversationId: parentId,
+    title,
+    callerKind: caller.callerKind,
+    callerRole: caller.callerRole,
+  };
+}
+
+// ============================================================================
+// Cross-Process Per-Session Lock + Atomic Revisioned Bindings (P1-5)
+// ============================================================================
+
+function bindingFilePath(sessionId) {
+  assertValidSessionId(sessionId);
+  return path.join(BINDINGS_DIR, `${sessionId}.json`);
+}
+
+function sessionLockPath(sessionId) {
+  assertValidSessionId(sessionId);
+  return path.join(LOCKS_DIR, `${sessionId}.lock`);
+}
+
+function sessionTombstonePath(sessionId) {
+  assertValidSessionId(sessionId);
+  return path.join(TOMBSTONES_DIR, `${sessionId}.json`);
+}
+
+export function hasSessionTombstone(sessionId) {
+  if (!isValidSessionId(sessionId)) return null;
+  const p = path.join(TOMBSTONES_DIR, `${sessionId}.json`);
+  try {
+    const raw = fs.readFileSync(p, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.state === 'deleted') {
+      return parsed;
+    }
+    return { sessionId, state: 'deleted' };
+  } catch {
+    return fs.existsSync(p) ? { sessionId, state: 'deleted' } : null;
+  }
+}
+
+function writeSessionTombstone(sessionId, meta = {}) {
+  const target = sessionTombstonePath(sessionId);
+  fs.mkdirSync(TOMBSTONES_DIR, { recursive: true });
+  const payload = {
+    sessionId,
+    state: 'deleted',
+    deletedAt: new Date().toISOString(),
+    ...meta,
+  };
+  const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmpPath, target);
+      return payload;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+        sleepSyncMs(25 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    // ignore
+  }
+  throw lastErr;
+}
+
+export function clearSessionTombstone(sessionId) {
+  if (!isValidSessionId(sessionId)) return false;
+  const p = path.join(TOMBSTONES_DIR, `${sessionId}.json`);
+  const existed = fs.existsSync(p);
+  try {
+    fs.rmSync(p, { force: true });
+  } catch {
+    return false;
+  }
+  return existed;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+export function isLockMetadataStale(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  // Turn-3 polish: NEVER treat a lock as stale solely on TTL if ownerPid is a valid live PID!
+  if (Number.isInteger(parsed.pid) && parsed.pid > 0) {
+    return !isPidAlive(parsed.pid);
+  }
+  // Malformed lock missing valid positive PID: allow reclaim only after TTL expiry
+  return typeof parsed.expiresAtMs === 'number' && parsed.expiresAtMs < Date.now();
+}
+
+function tryAtomicReclaimStaleLock(lockPath, expectedOwner) {
+  const reclaimPath = `${lockPath}.reclaiming.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.renameSync(lockPath, reclaimPath);
+  } catch {
+    // Another process already moved or released it
+    return false;
+  }
+
+  // Re-verify the renamed file is indeed the stale lock (never unlink a newly acquired live lock)
+  try {
+    const movedRaw = fs.readFileSync(reclaimPath, 'utf8');
+    const moved = JSON.parse(movedRaw);
+    const matchesTarget = expectedOwner ? moved?.owner === expectedOwner : true;
+    if (!matchesTarget && !isLockMetadataStale(moved)) {
+      // Restore live lock if lockPath is still free
+      try {
+        if (!fs.existsSync(lockPath)) {
+          fs.renameSync(reclaimPath, lockPath);
+        }
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+  } catch {
+    // Corrupt lockfile: safe to unlink
+  }
+
+  try {
+    fs.unlinkSync(reclaimPath);
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+export function withSessionLock(sessionId, fn, { timeoutMs = 10000, lockTtlMs = 30000 } = {}) {
+  const lockPath = sessionLockPath(sessionId);
+  fs.mkdirSync(LOCKS_DIR, { recursive: true });
+  const owner = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const deadline = Date.now() + timeoutMs;
+
+  let acquired = false;
+  while (Date.now() <= deadline) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        const meta = JSON.stringify({
+          pid: process.pid,
+          owner,
+          acquiredAtMs: Date.now(),
+          expiresAtMs: Date.now() + lockTtlMs,
+        });
+        fs.writeFileSync(fd, meta, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        // Race-free stale lock recovery via atomic rename + verify + unlink
+        try {
+          const raw = fs.readFileSync(lockPath, 'utf8');
+          const parsed = JSON.parse(raw);
+          if (isLockMetadataStale(parsed)) {
+            tryAtomicReclaimStaleLock(lockPath, parsed.owner || null);
+            continue;
+          }
+        } catch {
+          // Corrupt or half-written lockfile: atomically reclaim if older than 5s
+          const lst = safeStat(lockPath);
+          if (lst && Date.now() - lst.mtimeMs > 5000) {
+            tryAtomicReclaimStaleLock(lockPath, null);
+            continue;
+          }
+        }
+        sleepSyncMs(25);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!acquired) {
+    throw new Error(`Timed out waiting for session lock: ${sessionId}`);
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const currentRaw = fs.readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(currentRaw);
+      if (parsed?.owner === owner) {
+        tryAtomicReclaimStaleLock(lockPath, owner);
+      }
+    } catch {
+      // Lock already removed or replaced
+    }
+  }
+}
+
+export function loadBinding(sessionId) {
+  if (!isValidSessionId(sessionId)) return null;
+  const p = path.join(BINDINGS_DIR, `${sessionId}.json`);
+  try {
+    const raw = fs.readFileSync(p, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!parsed.sessionId) parsed.sessionId = sessionId;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function loadAllBindings() {
+  if (!fs.existsSync(BINDINGS_DIR)) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(BINDINGS_DIR, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const results = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const id = ent.name.slice(0, -5);
+    if (!isValidSessionId(id)) continue;
+    const binding = loadBinding(id);
+    if (binding) results.push(binding);
+  }
+  return results;
+}
+
+export function saveBindingAtomic(binding) {
+  if (!binding || typeof binding !== 'object') {
+    throw new Error('Binding must be an object');
+  }
+  const target = bindingFilePath(binding.sessionId);
+  fs.mkdirSync(BINDINGS_DIR, { recursive: true });
+  const toSave = {
+    ...binding,
+    revision:
+      typeof binding.revision === 'number' && Number.isFinite(binding.revision)
+        ? binding.revision
+        : 1,
+  };
+  const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(toSave, null, 2), 'utf8');
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmpPath, target);
+      return toSave;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+        sleepSyncMs(25 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    // ignore
+  }
+  throw lastErr;
+}
+
+function removeBindingFileStrict(sessionId) {
+  if (!isValidSessionId(sessionId)) {
+    return { ok: false, existed: false, error: 'Invalid sessionId' };
+  }
+  const p = path.join(BINDINGS_DIR, `${sessionId}.json`);
+  const existed = fs.existsSync(p);
+  if (!existed) {
+    return { ok: true, existed: false, error: null };
+  }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fs.unlinkSync(p);
+      return { ok: true, existed: true, error: null };
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { ok: true, existed: true, error: null };
+      }
+      lastErr = err;
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+        sleepSyncMs(25 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  return { ok: false, existed: true, error: lastErr?.message || 'Unable to unlink binding file' };
+}
+
+export function deleteBindingFile(sessionId) {
+  const res = removeBindingFileStrict(sessionId);
+  return Boolean(res.ok && res.existed);
+}
+
+function isBindingTerminal(binding) {
+  if (!binding) return false;
+  return (
+    binding.archived === true ||
+    binding.deleted === true ||
+    binding.state === 'archived' ||
+    binding.state === 'deleted'
+  );
+}
+
+/**
+ * Strict running-state lease check (P1-5):
+ * A binding is running ONLY if it is non-terminal, has `running === true`,
+ * holds a live `runningPid`, AND has an unexpired `leaseExpiresAtMs > Date.now()`.
+ * Dead or PID-less `running: true` states can NEVER bypass the native `archived === 0` filter.
+ */
+function resolveEffectiveRunning(binding) {
+  if (!binding || binding.running !== true || isBindingTerminal(binding)) return false;
+  if (!Number.isInteger(binding.runningPid) || binding.runningPid <= 0) return false;
+  if (typeof binding.leaseExpiresAtMs !== 'number' || binding.leaseExpiresAtMs <= Date.now()) {
+    return false;
+  }
+  return isPidAlive(binding.runningPid);
+}
+
+// ============================================================================
+// Workspace Snapshots & Honest Diffing (P1-10)
+// ============================================================================
+
+function runGitSync(cwd, args, timeoutMs = 8000) {
+  try {
+    const out = execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, stdout: out, stderr: '' };
+  } catch (err) {
+    return {
+      ok: false,
+      stdout: String(err.stdout || ''),
+      stderr: String(err.stderr || err.message || ''),
+    };
+  }
+}
+
+function detectGitRoot(cwd) {
+  const res = runGitSync(cwd, ['rev-parse', '--show-toplevel'], 4000);
+  if (!res.ok) return null;
+  const root = res.stdout.trim();
+  return root ? path.resolve(root) : null;
+}
+
+function hashFileQuick(absPath, size) {
+  if (size > MAX_HASH_BYTES) return null;
+  try {
+    const buf = fs.readFileSync(absPath);
+    return crypto.createHash('sha1').update(buf).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function countTextLinesQuick(absPath) {
+  try {
+    const st = fs.statSync(absPath);
+    if (!st.isFile() || st.size > 1024 * 1024) return null;
+    const buf = fs.readFileSync(absPath);
+    if (buf.length === 0) return 0;
+    const probeLen = Math.min(buf.length, 4096);
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) return null;
+    }
+    let lines = 1;
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i] === 10) lines++;
+    }
+    if (buf[buf.length - 1] === 10) lines--;
+    return lines;
+  } catch {
+    return null;
+  }
+}
+
+function parseGitNumstatMap(cwd, gitRoot, extraArgs = []) {
+  const map = new Map();
+  const res = runGitSync(cwd, ['diff', '--numstat', '-z', ...extraArgs], 8000);
+  if (!res.ok || !res.stdout) return { ok: res.ok, map, error: res.ok ? null : res.stderr };
+  const tokens = res.stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i++];
+    if (!tok) continue;
+    const parts = tok.split('\t');
+    if (parts.length < 3) continue;
+    const addRaw = parts[0];
+    const delRaw = parts[1];
+    let fileRel = parts.slice(2).join('\t');
+    if (fileRel === '' && i + 1 < tokens.length) {
+      i++;
+      fileRel = tokens[i++] || '';
+    }
+    if (!fileRel) continue;
+    const abs = path.resolve(gitRoot, fileRel);
+    const relToCwd = toPosixRel(path.relative(cwd, abs));
+    if (!relToCwd || relToCwd.startsWith('../')) continue;
+    const additions = addRaw === '-' ? null : Number.parseInt(addRaw, 10);
+    const deletions = delRaw === '-' ? null : Number.parseInt(delRaw, 10);
+    const prev = map.get(relToCwd);
+    if (prev) {
+      map.set(relToCwd, {
+        additions:
+          prev.additions === null || additions === null ? null : prev.additions + additions,
+        deletions:
+          prev.deletions === null || deletions === null ? null : prev.deletions + deletions,
+      });
+    } else {
+      map.set(relToCwd, {
+        additions: Number.isFinite(additions) ? additions : null,
+        deletions: Number.isFinite(deletions) ? deletions : null,
+      });
+    }
+  }
+  return { ok: true, map, error: null };
+}
+
+function parseGitStatusMap(cwd, gitRoot) {
+  const statusMap = new Map();
+  const res = runGitSync(cwd, ['status', '--porcelain=v1', '-uall', '-z'], 8000);
+  if (!res.ok) {
+    return {
+      ok: false,
+      statusMap,
+      truncated: false,
+      error: res.stderr || 'git status failed',
+    };
+  }
+  if (!res.stdout) {
+    return { ok: true, statusMap, truncated: false, error: null };
+  }
+  const tokens = res.stdout.split('\0');
+  let i = 0;
+  let count = 0;
+  let truncated = false;
+  while (i < tokens.length) {
+    const entry = tokens[i++];
+    if (!entry || entry.length < 4) continue;
+    if (count >= MAX_WALK_FILES) {
+      truncated = true;
+      break;
+    }
+    const code = entry.slice(0, 2);
+    const relFromGitRoot = entry.slice(3);
+    if (code[0] === 'R' || code[0] === 'C' || code[1] === 'R' || code[1] === 'C') {
+      i++;
+    }
+    const abs = path.resolve(gitRoot, relFromGitRoot);
+    const relToCwd = toPosixRel(path.relative(cwd, abs));
+    if (!relToCwd || relToCwd.startsWith('../')) continue;
+    const st = safeStat(abs);
+    const exists = Boolean(st && st.isFile());
+    statusMap.set(relToCwd, {
+      code,
+      exists,
+      size: exists ? st.size : 0,
+      mtimeMs: exists ? st.mtimeMs : 0,
+      sha1: exists ? hashFileQuick(abs, st.size) : null,
+    });
+    count++;
+  }
+  return { ok: true, statusMap, truncated, error: null };
+}
+
+export function captureWorkspaceSnapshot(cwd) {
+  const resolvedCwd = normalizeDisplayPath(cwd);
+  if (!resolvedCwd || !fs.existsSync(resolvedCwd)) {
+    return {
+      mode: 'error',
+      root: resolvedCwd,
+      cwd: resolvedCwd,
+      isGit: false,
+      gitRoot: null,
+      head: null,
+      complete: false,
+      truncated: false,
+      error: `Directory does not exist: ${resolvedCwd}`,
+      statusMap: new Map(),
+      numstatMap: new Map(),
+      files: new Map(),
+    };
+  }
+
+  const gitRoot = detectGitRoot(resolvedCwd);
+  if (gitRoot) {
+    const headRes = runGitSync(resolvedCwd, ['rev-parse', 'HEAD'], 4000);
+    const head = headRes.ok ? headRes.stdout.trim() : null;
+    const stRes = parseGitStatusMap(resolvedCwd, gitRoot);
+    const nsRes = head
+      ? parseGitNumstatMap(resolvedCwd, gitRoot, ['HEAD'])
+      : parseGitNumstatMap(resolvedCwd, gitRoot, []);
+    const complete = Boolean(stRes.ok && !stRes.truncated);
+    return {
+      mode: 'git',
+      root: resolvedCwd,
+      cwd: resolvedCwd,
+      isGit: true,
+      gitRoot,
+      head,
+      complete,
+      truncated: stRes.truncated,
+      error: stRes.error || (nsRes.ok ? null : nsRes.error),
+      statusMap: stRes.statusMap,
+      numstatMap: nsRes.map,
+      files: new Map(),
+    };
+  }
+
+  const files = new Map();
+  let truncated = false;
+  let readError = null;
+  const stack = [resolvedCwd];
+
+  while (stack.length > 0 && !truncated) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      readError = readError || err.message;
+      continue;
+    }
+    for (const ent of entries) {
+      if (files.size >= MAX_WALK_FILES) {
+        truncated = true;
+        break;
+      }
+      if (ent.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!EXCLUDED_WALK_DIRS.has(ent.name)) {
+          stack.push(fullPath);
+        }
+      } else if (ent.isFile()) {
+        const st = safeStat(fullPath);
+        if (!st) {
+          readError = readError || `Unable to stat ${fullPath}`;
+          continue;
+        }
+        const rel = toPosixRel(path.relative(resolvedCwd, fullPath));
+        files.set(rel, {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          sha1: hashFileQuick(fullPath, st.size),
+        });
+      }
+    }
+  }
+
+  return {
+    mode: 'fs',
+    root: resolvedCwd,
+    cwd: resolvedCwd,
+    isGit: false,
+    gitRoot: null,
+    head: null,
+    complete: !truncated && !readError,
+    truncated,
+    error: readError,
+    statusMap: new Map(),
+    numstatMap: new Map(),
+    files,
+  };
+}
+
+function didFileEntryChange(beforeEntry, afterEntry) {
+  if (beforeEntry.exists !== afterEntry.exists) return true;
+  if (beforeEntry.sha1 && afterEntry.sha1) {
+    return beforeEntry.sha1 !== afterEntry.sha1;
+  }
+  return beforeEntry.size !== afterEntry.size || beforeEntry.mtimeMs !== afterEntry.mtimeMs;
+}
+
+export function compareWorkspaceSnapshots(cwd, before, after) {
+  const resolvedCwd = normalizeDisplayPath(cwd);
+  if (!before || !after) {
+    return { comparable: false, complete: false, reason: 'missing-snapshot', filesChanged: [] };
+  }
+
+  // Guard against mode mismatch, root mismatch, or errored snapshots
+  const beforeMode = before.mode || (before.isGit ? 'git' : 'fs');
+  const afterMode = after.mode || (after.isGit ? 'git' : 'fs');
+  const beforeRoot = normalizePathForCompare(before.root || before.cwd || resolvedCwd);
+  const afterRoot = normalizePathForCompare(after.root || after.cwd || resolvedCwd);
+  if (beforeMode === 'error' || afterMode === 'error') {
+    return { comparable: false, complete: false, reason: 'snapshot-error', filesChanged: [] };
+  }
+  if (beforeMode !== afterMode) {
+    return { comparable: false, complete: false, reason: 'mode-mismatch', filesChanged: [] };
+  }
+  if (beforeRoot !== afterRoot) {
+    return { comparable: false, complete: false, reason: 'root-mismatch', filesChanged: [] };
+  }
+
+  const bothComplete = Boolean(
+    before.complete !== false &&
+      after.complete !== false &&
+      !before.truncated &&
+      !after.truncated &&
+      !before.error &&
+      !after.error,
+  );
+
+  if (beforeMode === 'git') {
+    if (!bothComplete && (before.error || after.error)) {
+      return { comparable: false, complete: false, reason: 'git-status-error', filesChanged: [] };
+    }
+    const changed = new Map();
+
+    // 1. Committed changes if HEAD moved
+    if (before.head && after.head && before.head !== after.head) {
+      const ns = runGitSync(
+        resolvedCwd,
+        ['diff', '--name-status', '-z', before.head, after.head],
+        8000,
+      );
+      const commitNumstat = parseGitNumstatMap(resolvedCwd, after.gitRoot, [
+        before.head,
+        after.head,
+      ]);
+      if (ns.ok && ns.stdout) {
+        const tokens = ns.stdout.split('\0');
+        let i = 0;
+        while (i < tokens.length) {
+          const stCode = tokens[i++];
+          if (!stCode) continue;
+          let relFromGit;
+          if (stCode.startsWith('R') || stCode.startsWith('C')) {
+            i++;
+            relFromGit = tokens[i++] || '';
+          } else {
+            relFromGit = tokens[i++] || '';
+          }
+          if (!relFromGit) continue;
+          const abs = path.resolve(after.gitRoot, relFromGit);
+          const relToCwd = toPosixRel(path.relative(resolvedCwd, abs));
+          if (!relToCwd || relToCwd.startsWith('../')) continue;
+          let action = 'modified';
+          if (stCode.startsWith('A')) action = 'created';
+          else if (stCode.startsWith('D')) action = 'deleted';
+          const stats = commitNumstat.map.get(relToCwd);
+          changed.set(relToCwd, {
+            path: relToCwd,
+            action,
+            additions: stats ? stats.additions : null,
+            deletions: stats ? stats.deletions : null,
+          });
+        }
+      }
+    }
+
+    // 2. Working tree & untracked changes
+    const allPaths = new Set([...before.statusMap.keys(), ...after.statusMap.keys()]);
+    for (const rel of allPaths) {
+      const b = before.statusMap.get(rel);
+      const a = after.statusMap.get(rel);
+
+      if (!b && a) {
+        let action = 'modified';
+        if (!a.exists || a.code.includes('D')) action = 'deleted';
+        else if (a.code === '??' || a.code[0] === 'A') action = 'created';
+        if (action === 'deleted' && !bothComplete) continue;
+        const ns = after.numstatMap.get(rel);
+        let additions = ns ? ns.additions : null;
+        let deletions = ns ? ns.deletions : null;
+        if (action === 'created' && additions === null && a.exists) {
+          const lines = countTextLinesQuick(path.join(resolvedCwd, rel));
+          if (lines !== null) {
+            additions = lines;
+            deletions = 0;
+          }
+        }
+        changed.set(rel, { path: rel, action, additions, deletions });
+      } else if (b && !a) {
+        if (!bothComplete) continue;
+        const abs = path.join(resolvedCwd, rel);
+        const existsNow = safeFileExists(abs);
+        if (!existsNow && b.exists) {
+          changed.set(rel, { path: rel, action: 'deleted', additions: null, deletions: null });
+        } else if (existsNow && !changed.has(rel)) {
+          const st = safeStat(abs);
+          const curSha = st ? hashFileQuick(abs, st.size) : null;
+          if (curSha && b.sha1 && curSha !== b.sha1) {
+            changed.set(rel, { path: rel, action: 'modified', additions: null, deletions: null });
+          }
+        }
+      } else if (b && a && didFileEntryChange(b, a)) {
+        let action = 'modified';
+        if (!a.exists) action = 'deleted';
+        else if (!b.exists) action = 'created';
+        if (action === 'deleted' && !bothComplete) continue;
+        const nsAfter = after.numstatMap.get(rel);
+        const nsBefore = before.numstatMap.get(rel);
+        let additions = nsAfter ? nsAfter.additions : null;
+        let deletions = nsAfter ? nsAfter.deletions : null;
+        if (
+          nsAfter &&
+          nsBefore &&
+          nsAfter.additions !== null &&
+          nsBefore.additions !== null &&
+          nsAfter.deletions !== null &&
+          nsBefore.deletions !== null
+        ) {
+          const dAdd = nsAfter.additions - nsBefore.additions;
+          const dDel = nsAfter.deletions - nsBefore.deletions;
+          if (dAdd >= 0 && dDel >= 0 && (dAdd > 0 || dDel > 0)) {
+            additions = dAdd;
+            deletions = dDel;
+          }
+        }
+        changed.set(rel, { path: rel, action, additions, deletions });
+      }
+    }
+
+    return {
+      comparable: true,
+      complete: bothComplete,
+      reason: bothComplete ? null : 'incomplete-snapshot',
+      filesChanged: [...changed.values()].sort((x, y) => x.path.localeCompare(y.path)),
+    };
+  }
+
+  // Non-Git directory diff
+  const changes = [];
+  for (const [rel, afterMeta] of after.files.entries()) {
+    const beforeMeta = before.files.get(rel);
+    if (!beforeMeta) {
+      // On truncated/incomplete scans, a file newly inside the 5000 cap may just be a boundary shift
+      if (!bothComplete) continue;
+      const lines = countTextLinesQuick(path.join(resolvedCwd, rel));
+      changes.push({
+        path: rel,
+        action: 'created',
+        additions: lines,
+        deletions: lines !== null ? 0 : null,
+      });
+    } else {
+      const modified =
+        beforeMeta.sha1 && afterMeta.sha1
+          ? beforeMeta.sha1 !== afterMeta.sha1
+          : beforeMeta.size !== afterMeta.size || beforeMeta.mtimeMs !== afterMeta.mtimeMs;
+      if (modified) {
+        changes.push({
+          path: rel,
+          action: 'modified',
+          additions: null,
+          deletions: null,
+        });
+      }
+    }
+  }
+  // NEVER report `deleted` on incomplete/truncated/errored scans
+  if (bothComplete) {
+    for (const rel of before.files.keys()) {
+      if (!after.files.has(rel)) {
+        changes.push({
+          path: rel,
+          action: 'deleted',
+          additions: null,
+          deletions: null,
+        });
+      }
+    }
+  }
+  return {
+    comparable: true,
+    complete: bothComplete,
+    reason: bothComplete ? null : 'incomplete-snapshot',
+    filesChanged: changes.sort((x, y) => x.path.localeCompare(y.path)),
+  };
+}
+
+export function diffWorkspaceSnapshots(cwd, before, after) {
+  const cmp = compareWorkspaceSnapshots(cwd, before, after);
+  const arr = cmp.filesChanged;
+  Object.defineProperty(arr, 'comparable', { value: cmp.comparable, enumerable: false });
+  Object.defineProperty(arr, 'complete', { value: cmp.complete, enumerable: false });
+  Object.defineProperty(arr, 'reason', { value: cmp.reason, enumerable: false });
+  return arr;
+}
+
+function diffWorktreeChanges(worktreeCwd, baseHead) {
+  const afterSnap = captureWorkspaceSnapshot(worktreeCwd);
+  if (afterSnap.mode !== 'git' || !afterSnap.complete) {
+    return { filesChanged: [], complete: false, comparable: false };
+  }
+  const syntheticBefore = {
+    mode: 'git',
+    root: afterSnap.root,
+    cwd: afterSnap.cwd,
+    isGit: true,
+    gitRoot: afterSnap.gitRoot,
+    head: baseHead || afterSnap.head,
+    complete: true,
+    truncated: false,
+    error: null,
+    statusMap: new Map(),
+    numstatMap: new Map(),
+    files: new Map(),
+  };
+  const cmp = compareWorkspaceSnapshots(worktreeCwd, syntheticBefore, afterSnap);
+  return {
+    filesChanged: cmp.filesChanged,
+    complete: cmp.comparable && cmp.complete,
+    comparable: cmp.comparable,
+  };
+}
+
+// ============================================================================
+// Dashboard State & Session Details (P1-8, P1-9, P1-12)
+// ============================================================================
+
+function parseSandboxPolicy(raw) {
+  if (!raw) return '';
+  if (typeof raw === 'object' && raw.type) return String(raw.type);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed?.type) return String(parsed.type);
+      } catch {
+        // ignore
+      }
+    }
+    return trimmed;
+  }
+  return '';
+}
+
+function toEpochMs(msVal, secVal, isoVal) {
+  if (typeof msVal === 'number' && Number.isFinite(msVal) && msVal > 0) return msVal;
+  if (typeof secVal === 'number' && Number.isFinite(secVal) && secVal > 0) return secVal * 1000;
+  if (typeof isoVal === 'string' && isoVal) {
+    const parsed = Date.parse(isoVal);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function aggregateTurnsUsage(turns) {
+  let inp = 0;
+  let cached = 0;
+  let out = 0;
+  let hasKnown = false;
+  for (const t of turns || []) {
+    if (!t?.usage || typeof t.usage !== 'object') continue;
+    const tIn = Number(t.usage.inputTokens);
+    const tCached = Number(t.usage.cachedInputTokens);
+    const tOut = Number(t.usage.outputTokens);
+    if (
+      (Number.isFinite(tIn) && tIn > 0) ||
+      (Number.isFinite(tOut) && tOut > 0)
+    ) {
+      hasKnown = true;
+      inp += Math.max(0, tIn || 0);
+      cached += Math.max(0, tCached || 0);
+      out += Math.max(0, tOut || 0);
+    }
+  }
+  return hasKnown ? makeUsageObj(inp, cached, out) : null;
+}
+
+function buildSessionSummary(binding, nativeRow) {
+  const sessionId = binding?.sessionId || nativeRow?.id;
+  const running = resolveEffectiveRunning(binding);
+  const archived = running
+    ? false
+    : Boolean(isBindingTerminal(binding) || (nativeRow && Number(nativeRow.archived) !== 0));
+
+  const turns = Array.isArray(binding?.turns) ? binding.turns : [];
+  const filesTouched = Array.isArray(binding?.filesTouched) ? binding.filesTouched : [];
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+
+  const createdMs = Math.min(
+    ...[
+      toEpochMs(nativeRow?.created_at_ms, nativeRow?.created_at, null),
+      toEpochMs(null, null, binding?.createdAt),
+    ].filter((v) => v > 0),
+    Date.now(),
+  );
+  const updatedMs = Math.max(
+    toEpochMs(nativeRow?.updated_at_ms, nativeRow?.updated_at, null),
+    toEpochMs(null, null, binding?.updatedAt),
+    createdMs,
+  );
+
+  const usage = aggregateTurnsUsage(turns);
+
+  const agyRootConversationId =
+    binding?.agyRootConversationId || binding?.agyConversationId || 'unbound';
+  const agyConversationId = binding?.agyConversationId || agyRootConversationId;
+  const agyConversationTitle = binding?.agyConversationTitle || '';
+  const resolvedCaller =
+    typeof binding?.agyCallerKind === 'string' && ALLOWED_CALLER_KINDS.has(binding.agyCallerKind)
+      ? {
+          callerKind: binding.agyCallerKind,
+          callerRole: sanitizeCallerRole(binding.agyCallerRole || ''),
+        }
+      : resolveAgyCallerInfo({ agyConversationId, agyRootConversationId });
+  const agyCallerKind = resolvedCaller.callerKind;
+  const agyCallerRole = resolvedCaller.callerRole;
+
+  const title =
+    (binding?.title && String(binding.title).trim()) ||
+    (nativeRow?.title && String(nativeRow.title).trim()) ||
+    (nativeRow?.name && String(nativeRow.name).trim()) ||
+    (nativeRow?.first_user_message && String(nativeRow.first_user_message).trim().slice(0, 80)) ||
+    sessionId;
+
+  const cwd = normalizeDisplayPath(binding?.cwd || nativeRow?.cwd || '');
+  const model = nativeRow?.model || binding?.model || '';
+  const reasoningEffort = nativeRow?.reasoning_effort || binding?.effort || '';
+  const sandbox =
+    binding?.sandbox || parseSandboxPolicy(nativeRow?.sandbox_policy) || 'workspace-write';
+
+  return {
+    sessionId,
+    title,
+    cwd,
+    model,
+    reasoningEffort,
+    sandbox,
+    running,
+    archived,
+    revision: typeof binding?.revision === 'number' ? binding.revision : 1,
+    agyConversationId,
+    agyRootConversationId,
+    agyConversationTitle,
+    agyCallerKind,
+    agyCallerRole,
+    gitBranch: nativeRow?.git_branch || binding?.gitBranch || null,
+    turnCount: turns.length,
+    filesTouchedCount: filesTouched.length,
+    lastPromptPreview: lastTurn?.prompt
+      ? String(lastTurn.prompt).slice(0, 160)
+      : String(nativeRow?.first_user_message || '').slice(0, 160),
+    lastResponsePreview: lastTurn?.finalMessage
+      ? String(lastTurn.finalMessage).slice(0, 200)
+      : '',
+    usage,
+    tokensUsed:
+      Number(nativeRow?.tokens_used) || (usage ? usage.inputTokens + usage.outputTokens : 0),
+    createdAt: new Date(createdMs).toISOString(),
+    updatedAt: new Date(updatedMs).toISOString(),
+    updatedAtMs: updatedMs,
+  };
+}
+
+function formatCompactCallerTag(kind, role) {
+  if (kind === 'swarm') return role ? `swarm:${role}` : 'swarm';
+  if (kind === 'subagent') return role ? `subagent:${role}` : 'subagent';
+  if (kind === 'main') return 'main';
+  if (kind === 'unknown') return 'unknown';
+  return 'unbound';
+}
+
+export function getCallerActiveSessionsSnapshot(agyConversationId, { limit = 20 } = {}) {
+  const convId =
+    typeof agyConversationId === 'string' && agyConversationId.trim()
+      ? agyConversationId.trim()
+      : '';
+  if (!convId || convId === 'unbound') {
+    return { activeSessionCount: 0, activeSessions: [] };
+  }
+
+  const bindings = loadAllBindings();
+  const nativeRes = readNativeThreadsMap();
+  const isAuthoritative = nativeRes.status === 'ok';
+  const cachedNative = getLastKnownGoodNative(nativeRes.dbPath);
+  const nativeMap = isAuthoritative ? nativeRes.threads : (cachedNative?.threads || null);
+
+  const matched = [];
+  for (const binding of bindings) {
+    if (!binding || !isValidSessionId(binding.sessionId)) continue;
+    if (binding.deleted === true || binding.state === 'deleted') continue;
+    if (hasSessionTombstone(binding.sessionId)) continue;
+
+    const bConv = binding.agyConversationId || binding.agyRootConversationId || 'unbound';
+    const bRoot = binding.agyRootConversationId || bConv;
+    if (bRoot !== convId && bConv !== convId) continue;
+
+    const nativeRow = nativeMap ? nativeMap.get(binding.sessionId) || null : null;
+    const isRunning = resolveEffectiveRunning(binding);
+    if (nativeMap) {
+      const isNativeAlive = Boolean(nativeRow) && Number(nativeRow.archived) === 0;
+      if (!isRunning && (!isNativeAlive || isBindingTerminal(binding))) continue;
+    } else if (!isRunning && isBindingTerminal(binding)) {
+      continue;
+    }
+
+    matched.push(buildSessionSummary(binding, nativeRow));
+  }
+
+  matched.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const capped = Math.max(1, Math.min(Number(limit) || 20, 50));
+  return {
+    activeSessionCount: matched.length,
+    activeSessions: matched.slice(0, capped).map((s) => ({
+      sessionId: s.sessionId,
+      title: s.title,
+      sandbox: s.sandbox,
+      caller: formatCompactCallerTag(s.agyCallerKind, s.agyCallerRole),
+      turns: s.turnCount,
+      running: s.running,
+    })),
+  };
+}
+
+export function getActiveDashboardState(currentConversationId) {
+  const normalizedCurrentId =
+    typeof currentConversationId === 'string' && currentConversationId.trim()
+      ? currentConversationId.trim()
+      : null;
+
+  const bindings = loadAllBindings();
+  const nativeRes = readNativeThreadsMap();
+  const isAuthoritative = nativeRes.status === 'ok';
+  const stale = !isAuthoritative;
+
+  const cachedNative = getLastKnownGoodNative(nativeRes.dbPath);
+  let nativeMap;
+  if (isAuthoritative) {
+    nativeMap = nativeRes.threads;
+  } else if (cachedNative?.threads) {
+    nativeMap = cachedNative.threads;
+  } else {
+    nativeMap = null;
+  }
+
+  const aliveSessions = [];
+
+  for (const binding of bindings) {
+    if (!binding || !isValidSessionId(binding.sessionId)) continue;
+    if (binding.deleted === true || binding.state === 'deleted') continue;
+    if (hasSessionTombstone(binding.sessionId)) continue;
+
+    const nativeRow = nativeMap ? nativeMap.get(binding.sessionId) || null : null;
+    const isRunning = resolveEffectiveRunning(binding);
+
+    if (isAuthoritative) {
+      const isNativeAlive = Boolean(nativeRow) && Number(nativeRow.archived) === 0;
+      if (!isRunning && (!isNativeAlive || isBindingTerminal(binding))) {
+        continue;
+      }
+    } else if (nativeMap) {
+      // Transient SQLite failure with last-known-good snapshot
+      const isLastKnownAlive = Boolean(nativeRow) && Number(nativeRow.archived) === 0;
+      if (!isRunning && (!isLastKnownAlive || isBindingTerminal(binding))) {
+        continue;
+      }
+    } else {
+      // Transient SQLite failure before any good snapshot: don't falsely empty non-terminal bindings
+      if (!isRunning && isBindingTerminal(binding)) {
+        continue;
+      }
+    }
+
+    aliveSessions.push(buildSessionSummary(binding, nativeRow));
+  }
+
+  aliveSessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+  const currentSessions = normalizedCurrentId
+    ? aliveSessions.filter(
+        (s) =>
+          s.agyRootConversationId === normalizedCurrentId ||
+          s.agyConversationId === normalizedCurrentId,
+      )
+    : [];
+
+  const groupMap = new Map();
+  let totalFilesTouched = 0;
+  let runningCount = 0;
+
+  for (const s of aliveSessions) {
+    if (s.running) runningCount++;
+    totalFilesTouched += s.filesTouchedCount || 0;
+
+    const groupId = s.agyRootConversationId || 'unbound';
+    let group = groupMap.get(groupId);
+    if (!group) {
+      group = {
+        agyConversationId: groupId,
+        agyConversationTitle:
+          s.agyConversationTitle || (groupId === 'unbound' ? '未绑定对话' : groupId),
+        count: 0,
+        runningCount: 0,
+        updatedAt: s.updatedAt,
+        updatedAtMs: s.updatedAtMs,
+        sessions: [],
+      };
+      groupMap.set(groupId, group);
+    }
+    if (!group.agyConversationTitle || group.agyConversationTitle === groupId) {
+      if (s.agyConversationTitle) group.agyConversationTitle = s.agyConversationTitle;
+    }
+    group.sessions.push(s);
+    group.count = group.sessions.length;
+    if (s.running) group.runningCount++;
+    if (s.updatedAtMs > group.updatedAtMs) {
+      group.updatedAtMs = s.updatedAtMs;
+      group.updatedAt = s.updatedAt;
+    }
+  }
+
+  const agyGroups = [...groupMap.values()]
+    .filter((g) => g.sessions.length > 0)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+  const bin = resolveCodexCliBinary();
+  const setupStatus = inspectCodexEnvironment();
+
+  return {
+    currentConversationId: normalizedCurrentId,
+    stale,
+    sqliteStatus: nativeRes.status,
+    sqliteError: nativeRes.error,
+    setupStatus,
+    currentSessions,
+    agyGroups,
+    stats: {
+      totalAlive: aliveSessions.length,
+      runningCount,
+      currentCount: currentSessions.length,
+      agyGroupCount: agyGroups.length,
+      totalFilesTouched,
+    },
+    codexStatus: {
+      available: Boolean(bin.path),
+      path: bin.path,
+      source: bin.source,
+      sqliteAvailable: nativeRes.status === 'ok',
+      sqliteStatus: nativeRes.status,
+      sqliteError: nativeRes.error,
+    },
+  };
+}
+
+export function getSessionDetail(sessionId) {
+  if (!isValidSessionId(sessionId)) return null;
+  const binding = loadBinding(sessionId);
+  const nativeRes = readNativeThreadsMap();
+  const cachedNative = getLastKnownGoodNative(nativeRes.dbPath);
+  const nativeMap =
+    nativeRes.status === 'ok'
+      ? nativeRes.threads
+      : (cachedNative?.threads || new Map());
+  const nativeRow = nativeMap.get(sessionId) || null;
+  if (!binding && !nativeRow) return null;
+
+  const summary = buildSessionSummary(binding, nativeRow);
+  const rollout = parseRolloutDetails(nativeRow?.rollout_path);
+
+  let turns = [];
+  if (Array.isArray(binding?.turns) && binding.turns.length > 0) {
+    turns = binding.turns.map((t, idx) => {
+      // Never backfill unknown turn usage by array index from rollout (prevents cross-turn misattribution)
+      let turnUsage = null;
+      if (
+        t.usage &&
+        typeof t.usage === 'object' &&
+        ((Number(t.usage.inputTokens) || 0) > 0 || (Number(t.usage.outputTokens) || 0) > 0)
+      ) {
+        turnUsage = makeUsageObj(
+          t.usage.inputTokens,
+          t.usage.cachedInputTokens,
+          t.usage.outputTokens,
+        );
+      }
+      return {
+        turnIndex: t.turnIndex || idx + 1,
+        mode: t.mode || (idx === 0 ? 'run' : 'resume'),
+        prompt: t.prompt || '',
+        finalMessage: t.finalMessage || '',
+        exitCode: typeof t.exitCode === 'number' ? t.exitCode : 0,
+        durationMs: typeof t.durationMs === 'number' ? t.durationMs : null,
+        startedAt: t.startedAt || null,
+        completedAt: t.completedAt || null,
+        usage: turnUsage,
+        filesChanged: Array.isArray(t.filesChanged) ? t.filesChanged : [],
+      };
+    });
+  } else if (!rollout.truncated && rollout.turns.length > 0) {
+    turns = rollout.turns.map((rt, idx) => ({
+      turnIndex: rt.turnIndex || idx + 1,
+      mode: idx === 0 ? 'run' : 'resume',
+      prompt: rt.prompt,
+      finalMessage: rt.response,
+      exitCode: 0,
+      durationMs: rt.durationMs,
+      startedAt: rt.startedAt,
+      completedAt: rt.completedAt,
+      usage: rt.usage,
+      filesChanged: [],
+    }));
+  }
+
+  const filesTouched = Array.isArray(binding?.filesTouched) ? binding.filesTouched : [];
+  const effectiveUsage =
+    rollout.usage.inputTokens > 0
+      ? makeUsageObj(
+          rollout.usage.inputTokens,
+          rollout.usage.cachedInputTokens,
+          rollout.usage.outputTokens,
+        )
+      : summary.usage;
+
+  return {
+    ...summary,
+    stale: nativeRes.status !== 'ok',
+    sqliteStatus: nativeRes.status,
+    turnCount: turns.length,
+    filesTouchedCount: filesTouched.length,
+    usage: effectiveUsage,
+    turns,
+    filesTouched,
+    rolloutUsage: rollout.usage.inputTokens > 0 ? rollout.usage : null,
+    rolloutTruncated: rollout.truncated,
+    native: nativeRow,
+  };
+}
+
+// ============================================================================
+// File Preview / Diff Boundary (P1-6)
+// ============================================================================
+
+function collectAuthorizedSessionFiles(binding) {
+  const allowed = new Set();
+  if (!binding) return allowed;
+  if (Array.isArray(binding.filesTouched)) {
+    for (const item of binding.filesTouched) {
+      if (item && typeof item.path === 'string' && item.path.trim()) {
+        allowed.add(normalizeRelPathKey(item.path));
+      }
+    }
+  }
+  if (Array.isArray(binding.turns)) {
+    for (const turn of binding.turns) {
+      if (!Array.isArray(turn?.filesChanged)) continue;
+      for (const ch of turn.filesChanged) {
+        if (ch && typeof ch.path === 'string' && ch.path.trim()) {
+          allowed.add(normalizeRelPathKey(ch.path));
+        }
+      }
+    }
+  }
+  return allowed;
+}
+
+function findNearestExistingAncestor(targetPath, rootDir) {
+  let cur = targetPath;
+  while (true) {
+    if (safeLstat(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (!parent || parent === cur) return null;
+    if (!isPathInsideOrEqual(rootDir, parent)) return rootDir;
+    cur = parent;
+  }
+}
+
+export function getFilePreviewOrDiff(sessionId, relPath) {
+  if (!isValidSessionId(sessionId)) {
+    return { ok: false, status: 400, error: 'Invalid sessionId' };
+  }
+  if (typeof relPath !== 'string' || !relPath.trim() || relPath.includes('\0')) {
+    return { ok: false, status: 400, error: 'Invalid file path' };
+  }
+
+  const binding = loadBinding(sessionId);
+  const nativeRes = binding ? null : readNativeThreadsMap();
+  const nativeRow = binding ? null : nativeRes?.threads?.get(sessionId) || null;
+  const rawCwd = binding?.cwd || nativeRow?.cwd;
+  if (!rawCwd) {
+    return { ok: false, status: 404, error: 'Session or workspace not found' };
+  }
+
+  const cleaned = relPath.trim();
+  if (
+    path.isAbsolute(cleaned) ||
+    /^[a-zA-Z]:/.test(cleaned) ||
+    cleaned.startsWith('\\\\') ||
+    cleaned.startsWith('/')
+  ) {
+    return { ok: false, status: 403, error: 'Path traversal rejected' };
+  }
+
+  const rootDir = normalizeDisplayPath(rawCwd);
+  const absPath = path.resolve(rootDir, cleaned);
+  if (!isPathInsideRoot(rootDir, absPath)) {
+    return { ok: false, status: 403, error: 'Path traversal rejected' };
+  }
+
+  // P1-6: Authorize strictly against session's filesTouched
+  const posixRel = toPosixRel(path.relative(rootDir, absPath));
+  const authorizedFiles = collectAuthorizedSessionFiles(binding);
+  if (!binding || !authorizedFiles.has(normalizeRelPathKey(posixRel))) {
+    return { ok: false, status: 403, error: 'File is not in session filesTouched' };
+  }
+
+  if (!fs.existsSync(rootDir)) {
+    return { ok: false, status: 404, error: 'Session workspace no longer exists' };
+  }
+
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return { ok: false, status: 403, error: 'Unable to verify workspace root' };
+  }
+
+  // P1-6: Reject any symlink/junction along the relative path below rootDir (blocks both
+  // workspace-escaping symlinks and intra-workspace symlink swaps like calc.js -> .env).
+  const relSegments = posixRel.split('/').filter(Boolean);
+  let walkCur = rootDir;
+  for (const seg of relSegments) {
+    walkCur = path.join(walkCur, seg);
+    const segLst = safeLstat(walkCur);
+    if (!segLst) break;
+    if (segLst.isSymbolicLink()) {
+      return { ok: false, status: 403, error: 'Symlink path traversal rejected' };
+    }
+  }
+
+  // P1-6: Verify realpath of nearest existing ancestor even when target does not exist
+  const nearestExisting = findNearestExistingAncestor(absPath, rootDir);
+  if (!nearestExisting) {
+    return { ok: false, status: 403, error: 'Unable to verify file path ancestry' };
+  }
+  let realNearest;
+  try {
+    realNearest = fs.realpathSync(nearestExisting);
+  } catch {
+    return { ok: false, status: 403, error: 'Unable to verify ancestor realpath' };
+  }
+  if (!isPathInsideOrEqual(realRoot, realNearest)) {
+    return { ok: false, status: 403, error: 'Symlink path traversal rejected' };
+  }
+
+  const targetLstat = safeLstat(absPath);
+  const isGit = Boolean(detectGitRoot(realRoot));
+  const literalPathspec = `:(literal)${posixRel}`;
+
+  if (!targetLstat) {
+    if (isGit) {
+      const diffRes = runGitSync(realRoot, ['diff', '--', literalPathspec], 5000);
+      if (diffRes.ok && diffRes.stdout.trim()) {
+        const buf = Buffer.from(diffRes.stdout, 'utf8');
+        const truncated = buf.length > MAX_PREVIEW_BYTES;
+        const text = truncated ? buf.subarray(0, MAX_PREVIEW_BYTES).toString('utf8') : diffRes.stdout;
+        return { ok: true, mode: 'deleted', text, truncated, absPath };
+      }
+    }
+    return {
+      ok: true,
+      mode: 'deleted',
+      text: '(File deleted or no longer exists on disk)',
+      truncated: false,
+      absPath,
+    };
+  }
+
+  // Target exists: verify realpath stays inside realRoot (blocks direct symlink & parent symlink)
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(absPath);
+  } catch {
+    return { ok: false, status: 403, error: 'Unable to verify target realpath' };
+  }
+  if (!isPathInsideRoot(realRoot, realTarget)) {
+    return { ok: false, status: 403, error: 'Symlink path traversal rejected' };
+  }
+
+  if (isGit) {
+    const diffRes = runGitSync(realRoot, ['diff', '--', literalPathspec], 5000);
+    if (diffRes.ok && diffRes.stdout.trim()) {
+      const buf = Buffer.from(diffRes.stdout, 'utf8');
+      const truncated = buf.length > MAX_PREVIEW_BYTES;
+      const text = truncated ? buf.subarray(0, MAX_PREVIEW_BYTES).toString('utf8') : diffRes.stdout;
+      return { ok: true, mode: 'diff', text, truncated, absPath: realTarget };
+    }
+  }
+
+  let fd;
+  try {
+    fd = fs.openSync(realTarget, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, status: 400, error: 'Target is not a regular file' };
+    }
+    const readLen = Math.min(st.size, MAX_PREVIEW_BYTES + 1);
+    const buf = Buffer.alloc(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+    const slice = buf.subarray(0, bytesRead);
+    const probeLen = Math.min(slice.length, 4096);
+    for (let i = 0; i < probeLen; i++) {
+      if (slice[i] === 0) {
+        return {
+          ok: true,
+          mode: 'content',
+          text: `[Binary file: ${st.size} bytes]`,
+          truncated: false,
+          absPath: realTarget,
+        };
+      }
+    }
+    const truncated = st.size > MAX_PREVIEW_BYTES || bytesRead > MAX_PREVIEW_BYTES;
+    const text = slice.subarray(0, Math.min(slice.length, MAX_PREVIEW_BYTES)).toString('utf8');
+    return { ok: true, mode: 'content', text, truncated, absPath: realTarget };
+  } catch (err) {
+    return { ok: false, status: 500, error: err.message };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Codex Execution, Resume, Archive, Delete
+// ============================================================================
+
+function mergeFilesTouched(existingList, filesChanged, turnIndex) {
+  const map = new Map();
+  for (const item of existingList || []) {
+    if (!item?.path) continue;
+    map.set(item.path, {
+      path: item.path,
+      lastAction: item.lastAction || 'modified',
+      turns: Array.isArray(item.turns) ? [...item.turns] : [],
+      additions: typeof item.additions === 'number' ? item.additions : null,
+      deletions: typeof item.deletions === 'number' ? item.deletions : null,
+    });
+  }
+  for (const ch of filesChanged || []) {
+    if (!ch?.path) continue;
+    const prev = map.get(ch.path);
+    if (prev) {
+      prev.lastAction = ch.action;
+      if (!prev.turns.includes(turnIndex)) prev.turns.push(turnIndex);
+      if (typeof ch.additions === 'number') prev.additions = ch.additions;
+      if (typeof ch.deletions === 'number') prev.deletions = ch.deletions;
+    } else {
+      map.set(ch.path, {
+        path: ch.path,
+        lastAction: ch.action,
+        turns: [turnIndex],
+        additions: typeof ch.additions === 'number' ? ch.additions : null,
+        deletions: typeof ch.deletions === 'number' ? ch.deletions : null,
+      });
+    }
+  }
+  return [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function runCodexJsonlProcess({ bin, args, cwd, prompt, timeoutMs, signal, onSpawn, onSessionId }) {
+  return new Promise((resolve) => {
+    const startMs = performance.now();
+    let child;
+    try {
+      child = spawnCodexProcess(bin, args, {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      resolve({
+        exitCode: 1,
+        sessionId: null,
+        discoveredCwd: null,
+        lastAgentMessage: '',
+        usage: null,
+        sawTurnCompletedUsage: false,
+        sawRecordUsage: false,
+        durationMs: Math.round(performance.now() - startMs),
+        errorMessage: err.message,
+        stderr: '',
+        timedOut: false,
+        cancelled: false,
+      });
+      return;
+    }
+
+    if (typeof onSpawn === 'function' && child.pid) {
+      try {
+        onSpawn(child.pid);
+      } catch {
+        // ignore
+      }
+    }
+
+    const stdoutDec = new StringDecoder('utf8');
+    const stderrDec = new StringDecoder('utf8');
+
+    let discoveredSessionId = null;
+    let discoveredCwd = null;
+    let lastAgentMessage = '';
+    let errorMessage = '';
+    let stderr = '';
+    let stdoutBuf = '';
+    let skippingOversizedLine = false;
+    let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let killGraceTimer = null;
+
+    const usageTotals = { input: 0, cached: 0, output: 0 };
+    let sawTurnCompletedUsage = false;
+    let sawRecordUsage = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killGraceTimer) clearTimeout(killGraceTimer);
+      unregister();
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const buildUsageResult = () => {
+      if (sawTurnCompletedUsage || sawRecordUsage) {
+        if (usageTotals.input > 0 || usageTotals.output > 0) {
+          return makeUsageObj(usageTotals.input, usageTotals.cached, usageTotals.output);
+        }
+      }
+      return null;
+    };
+
+    const settleOnce = (payload) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(payload);
+    };
+
+    const forceTerminate = (isTimeout) => {
+      if (isTimeout) timedOut = true;
+      else cancelled = true;
+      killProcessTree(child);
+      if (!killGraceTimer) {
+        killGraceTimer = setTimeout(() => {
+          try {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.stdin?.destroy();
+          } catch {
+            // ignore
+          }
+          const finalErr = (stderr + stderrDec.end()).trim();
+          settleOnce({
+            exitCode: timedOut ? 124 : 130,
+            sessionId: discoveredSessionId,
+            discoveredCwd,
+            lastAgentMessage,
+            usage: buildUsageResult(),
+            sawTurnCompletedUsage,
+            sawRecordUsage,
+            durationMs: Math.round(performance.now() - startMs),
+            errorMessage:
+              errorMessage ||
+              (timedOut
+                ? `Codex execution timed out after ${timeoutMs}ms`
+                : 'Codex execution cancelled'),
+            stderr: finalErr,
+            timedOut,
+            cancelled,
+          });
+        }, KILL_GRACE_MS);
+        killGraceTimer.unref();
+      }
+    };
+
+    const onAbort = () => forceTerminate(false);
+    const unregister = registerActiveProcess({
+      child,
+      cancel: () => forceTerminate(false),
+    });
+
+    if (signal) {
+      if (signal.aborted) {
+        forceTerminate(false);
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => forceTerminate(true), timeoutMs);
+
+    const handleJsonLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line || line[0] !== '{') return;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        return;
+      }
+
+      const maybeId =
+        (ev.type === 'thread.started' && (ev.thread_id || ev.session_id)) ||
+        ev.thread_id ||
+        ev.session_id ||
+        (ev.type === 'session_meta' && ev.payload?.id) ||
+        null;
+      if (!discoveredSessionId && isValidSessionId(maybeId)) {
+        discoveredSessionId = maybeId;
+        if (typeof onSessionId === 'function') {
+          try {
+            onSessionId(discoveredSessionId, child.pid);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const maybeCwd =
+        (ev.type === 'session_meta' && ev.payload?.cwd) ||
+        (ev.type === 'turn_context' && ev.payload?.cwd) ||
+        (ev.type === 'thread.started' && ev.cwd) ||
+        null;
+      if (typeof maybeCwd === 'string' && maybeCwd.trim()) {
+        discoveredCwd = normalizeDisplayPath(maybeCwd);
+      }
+
+      if (ev.type === 'item.completed' && ev.item) {
+        if (
+          (ev.item.type === 'agent_message' || ev.item.type === 'message') &&
+          typeof ev.item.text === 'string' &&
+          ev.item.text.trim()
+        ) {
+          lastAgentMessage = ev.item.text.trim();
+        }
+      } else if (ev.type === 'event_msg' && ev.payload) {
+        if (
+          ev.payload.type === 'task_complete' &&
+          typeof ev.payload.last_agent_message === 'string' &&
+          ev.payload.last_agent_message.trim()
+        ) {
+          lastAgentMessage = ev.payload.last_agent_message.trim();
+        } else if (
+          ev.payload.type === 'agent_message' &&
+          typeof ev.payload.message === 'string' &&
+          ev.payload.message.trim()
+        ) {
+          lastAgentMessage = ev.payload.message.trim();
+        }
+      }
+
+      // codex-cli 0.173+ emits session-cumulative usage on turn.completed
+      if (ev.type === 'turn.completed' && ev.usage) {
+        sawTurnCompletedUsage = true;
+        usageTotals.input = Number(ev.usage.input_tokens) || 0;
+        usageTotals.cached = Number(ev.usage.cached_input_tokens) || 0;
+        usageTotals.output = Number(ev.usage.output_tokens) || 0;
+      } else if (ev.type === 'token_usage_record' && ev.payload?.usage && !sawTurnCompletedUsage) {
+        sawRecordUsage = true;
+        usageTotals.input += Number(ev.payload.usage.input_tokens) || 0;
+        usageTotals.cached += Number(ev.payload.usage.cached_input_tokens) || 0;
+        usageTotals.output += Number(ev.payload.usage.output_tokens) || 0;
+      }
+
+      if (ev.type === 'error' && ev.message) {
+        errorMessage = String(ev.message);
+      } else if (ev.type === 'turn.failed' && ev.error?.message) {
+        errorMessage = String(ev.error.message);
+      }
+    };
+
+    const feedDecodedStdout = (text) => {
+      if (!text) return;
+      let chunk = text;
+      while (chunk.length > 0) {
+        if (skippingOversizedLine) {
+          const nl = chunk.indexOf('\n');
+          if (nl === -1) return;
+          skippingOversizedLine = false;
+          chunk = chunk.slice(nl + 1);
+          continue;
+        }
+        const nl = chunk.indexOf('\n');
+        if (nl === -1) {
+          if (stdoutBuf.length + chunk.length > MAX_JSONL_LINE_CHARS) {
+            stdoutBuf = '';
+            skippingOversizedLine = true;
+            return;
+          }
+          stdoutBuf += chunk;
+          return;
+        }
+        const linePart = chunk.slice(0, nl);
+        chunk = chunk.slice(nl + 1);
+        if (stdoutBuf.length + linePart.length <= MAX_JSONL_LINE_CHARS) {
+          handleJsonLine(stdoutBuf + linePart);
+        }
+        stdoutBuf = '';
+      }
+    };
+
+    child.stdout?.on('data', (chunk) => {
+      feedDecodedStdout(stdoutDec.write(chunk));
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      if (stderr.length < MAX_STDERR_CHARS) {
+        stderr += stderrDec.write(chunk);
+      }
+    });
+
+    child.on('error', (err) => {
+      settleOnce({
+        exitCode: 1,
+        sessionId: discoveredSessionId,
+        discoveredCwd,
+        lastAgentMessage,
+        usage: buildUsageResult(),
+        sawTurnCompletedUsage,
+        sawRecordUsage,
+        durationMs: Math.round(performance.now() - startMs),
+        errorMessage: err.message,
+        stderr: (stderr + stderrDec.end()).trim(),
+        timedOut,
+        cancelled,
+      });
+    });
+
+    child.on('close', (code) => {
+      const tailOut = stdoutDec.end();
+      if (tailOut) feedDecodedStdout(tailOut);
+      if (!skippingOversizedLine && stdoutBuf.trim()) {
+        handleJsonLine(stdoutBuf);
+      }
+      const finalStderr = (stderr + stderrDec.end()).trim();
+      const exitCode = timedOut ? 124 : cancelled ? 130 : (typeof code === 'number' ? code : 1);
+      if (timedOut && !errorMessage) {
+        errorMessage = `Codex execution timed out after ${timeoutMs}ms`;
+      } else if (cancelled && !errorMessage) {
+        errorMessage = 'Codex execution cancelled';
+      }
+      settleOnce({
+        exitCode,
+        sessionId: discoveredSessionId,
+        discoveredCwd,
+        lastAgentMessage,
+        usage: buildUsageResult(),
+        sawTurnCompletedUsage,
+        sawRecordUsage,
+        durationMs: Math.round(performance.now() - startMs),
+        errorMessage,
+        stderr: finalStderr,
+        timedOut,
+        cancelled,
+      });
+    });
+
+    try {
+      child.stdin?.on('error', () => {
+        // ignore EPIPE if process exits early
+      });
+      child.stdin?.end(String(prompt), 'utf8');
+    } catch {
+      // ignore
+    }
+  });
+}
+
+function readTmpLastMessage(tmpPath, fallbackText) {
+  try {
+    if (fs.existsSync(tmpPath)) {
+      const txt = fs.readFileSync(tmpPath, 'utf8').trim();
+      if (txt) return txt;
+    }
+  } catch {
+    // ignore
+  }
+  return fallbackText || '';
+}
+
+export async function dispatchCodexRun(rawParams = {}) {
+  const params = validateRunParams(rawParams, { allowSignal: true });
+  const {
+    cwd,
+    prompt,
+    title,
+    agyConversationId,
+    agyConversationTitle,
+    sandbox,
+    model,
+    effort,
+    worktree,
+    timeoutMs,
+    signal,
+  } = params;
+
+  const resolvedCwd = normalizeDisplayPath(cwd);
+  if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+    throw new Error(`Working directory does not exist: ${resolvedCwd}`);
+  }
+
+  // Phase 2 pre-flight readiness check: fail fast with structured errorCode before spawning codex exec
+  const envStatus = inspectCodexEnvironment();
+  if (!envStatus.ready) {
+    return {
+      ok: false,
+      errorCode: envStatus.reasonCode,
+      error: envStatus.remediation || 'Codex environment is not ready.',
+      setupStatus: envStatus,
+    };
+  }
+
+  const bin = requireCodexCliBinary();
+  const agyMeta = await resolveAgyConversationMeta(agyConversationId);
+  const agyRootConversationId = agyMeta.rootConversationId || 'unbound';
+  const agyCallerKind = agyMeta.callerKind || 'unbound';
+  const agyCallerRole = agyMeta.callerRole || '';
+  const resolvedAgyTitle =
+    (typeof agyConversationTitle === 'string' && agyConversationTitle.trim()) ||
+    agyMeta.title ||
+    '';
+
+  const effectiveTitle =
+    (typeof title === 'string' && title.trim()) ||
+    prompt.trim().split(/\r?\n/)[0].slice(0, 72);
+
+  const isGit = Boolean(detectGitRoot(resolvedCwd));
+  const beforeSnap = captureWorkspaceSnapshot(resolvedCwd);
+  const startedAt = new Date().toISOString();
+  const runId = crypto.randomUUID();
+  const leaseExpiresAtMs = Date.now() + timeoutMs + LEASE_GRACE_MS;
+
+  const tmpLastMsg = path.join(
+    os.tmpdir(),
+    `codex-hub-lastmsg-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.txt`,
+  );
+
+  const args = ['exec', '-C', resolvedCwd, '-s', sandbox, '--json', '-o', tmpLastMsg];
+  if (model) args.push('-m', model);
+  if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
+  if (worktree) args.push('--worktree');
+  if (!isGit) args.push('--skip-git-repo-check');
+  args.push('-');
+
+  let lockedSessionId = null;
+  let initialBindingCreated = false;
+
+  try {
+    const runRes = await runCodexJsonlProcess({
+      bin,
+      args,
+      cwd: resolvedCwd,
+      prompt,
+      timeoutMs,
+      signal,
+      onSessionId: (sid, pid) => {
+        lockedSessionId = sid;
+        withSessionLock(sid, () => {
+          if (hasSessionTombstone(sid)) return;
+          const existing = loadBinding(sid);
+          if (isBindingTerminal(existing)) return;
+          if (existing?.activeRunId && existing.activeRunId !== runId) return;
+          const nextBinding = {
+            ...(existing || {}),
+            sessionId: sid,
+            title: effectiveTitle,
+            cwd: resolvedCwd,
+            sandbox,
+            model: model || '',
+            effort: effort || '',
+            worktree,
+            agyConversationId: agyConversationId || agyRootConversationId,
+            agyRootConversationId,
+            agyConversationTitle: resolvedAgyTitle,
+            agyCallerKind,
+            agyCallerRole,
+            state: 'running',
+            running: true,
+            activeRunId: runId,
+            runningPid: pid || null,
+            leaseExpiresAtMs,
+            archived: false,
+            deleted: false,
+            revision: (existing?.revision || 0) + 1,
+            createdAt: existing?.createdAt || startedAt,
+            updatedAt: startedAt,
+            turns: Array.isArray(existing?.turns) ? existing.turns : [],
+            filesTouched: Array.isArray(existing?.filesTouched) ? existing.filesTouched : [],
+          };
+          saveBindingAtomic(nextBinding);
+          initialBindingCreated = true;
+        });
+      },
+    });
+
+    const completedAt = new Date().toISOString();
+    const finalMessage = readTmpLastMessage(tmpLastMsg, runRes.lastAgentMessage);
+    const sessionId = runRes.sessionId;
+    const nativeRes = sessionId ? readNativeThreadsMap() : null;
+    const nativeRow = sessionId && nativeRes?.status === 'ok' ? nativeRes.threads.get(sessionId) || null : null;
+
+    // Resolve actual execution directory (important for --worktree!)
+    let effectiveCwd = resolvedCwd;
+    let filesChanged = [];
+    let snapshotComplete = true;
+
+    if (worktree) {
+      const candidateWorktreeCwd =
+        (nativeRow?.cwd && normalizeDisplayPath(nativeRow.cwd)) || runRes.discoveredCwd || null;
+      if (
+        candidateWorktreeCwd &&
+        normalizePathForCompare(candidateWorktreeCwd) !== normalizePathForCompare(resolvedCwd) &&
+        fs.existsSync(candidateWorktreeCwd)
+      ) {
+        effectiveCwd = candidateWorktreeCwd;
+        const wtDiff = diffWorktreeChanges(effectiveCwd, beforeSnap.head);
+        filesChanged = wtDiff.filesChanged;
+        snapshotComplete = Boolean(wtDiff.comparable && wtDiff.complete);
+      } else {
+        // Honest reporting when worktree path cannot be resolved separately from original cwd
+        snapshotComplete = false;
+        filesChanged = [];
+      }
+    } else {
+      const afterSnap = captureWorkspaceSnapshot(resolvedCwd);
+      const cmp = compareWorkspaceSnapshots(resolvedCwd, beforeSnap, afterSnap);
+      snapshotComplete = Boolean(cmp.comparable && cmp.complete);
+      filesChanged = cmp.filesChanged;
+    }
+
+    let usage = runRes.usage;
+    if (sessionId && nativeRow?.rollout_path) {
+      const rollout = parseRolloutDetails(nativeRow.rollout_path);
+      if (rollout.usage.inputTokens > 0) {
+        usage = makeUsageObj(
+          rollout.usage.inputTokens,
+          rollout.usage.cachedInputTokens,
+          rollout.usage.outputTokens,
+          { source: 'rollout-total' },
+        );
+      }
+    }
+
+    if (sessionId) {
+      withSessionLock(sessionId, () => {
+        // Blocker #5: Never resurrect a tombstoned/deleted session or recreate a binding removed mid-run!
+        if (hasSessionTombstone(sessionId)) return;
+        const current = loadBinding(sessionId);
+        if (initialBindingCreated && !current) return;
+        if (current) {
+          if (isBindingTerminal(current)) return;
+          if (current.activeRunId !== runId) return;
+        } else {
+          // Only permit first creation at completion if onSessionId never fired AND native session is alive
+          if (nativeRes?.status === 'ok' && (!nativeRow || Number(nativeRow.archived) !== 0)) {
+            return;
+          }
+        }
+
+        const existingTurns = Array.isArray(current?.turns) ? current.turns : [];
+        const turnIndex = existingTurns.length + 1;
+        const turn = {
+          turnIndex,
+          mode: 'run',
+          runId,
+          prompt,
+          finalMessage,
+          exitCode: runRes.exitCode,
+          durationMs: runRes.durationMs,
+          startedAt,
+          completedAt,
+          usage,
+          filesChanged,
+          snapshotComplete,
+        };
+
+        const finalBinding = {
+          ...(current || {
+            sessionId,
+            title: effectiveTitle,
+            sandbox,
+            agyConversationId: agyConversationId || agyRootConversationId,
+            agyRootConversationId,
+            agyConversationTitle: resolvedAgyTitle,
+            agyCallerKind,
+            agyCallerRole,
+            createdAt: startedAt,
+          }),
+          cwd: effectiveCwd,
+          worktree,
+          model: nativeRow?.model || model || current?.model || '',
+          effort: nativeRow?.reasoning_effort || effort || current?.effort || '',
+          gitBranch: nativeRow?.git_branch || current?.gitBranch || null,
+          state: 'idle',
+          running: false,
+          activeRunId: null,
+          runningPid: null,
+          leaseExpiresAtMs: null,
+          archived: false,
+          deleted: false,
+          revision: (current?.revision || 0) + 1,
+          updatedAt: completedAt,
+          turns: [...existingTurns, turn],
+          filesTouched: mergeFilesTouched(current?.filesTouched, filesChanged, turnIndex),
+        };
+        saveBindingAtomic(finalBinding);
+      });
+    }
+
+    const ok = runRes.exitCode === 0 && Boolean(sessionId);
+    const callerSnapshot = getCallerActiveSessionsSnapshot(
+      agyConversationId || agyRootConversationId,
+    );
+    const result = {
+      ok,
+      sessionId,
+      agyRootConversationId,
+      agyConversationTitle: resolvedAgyTitle,
+      agyCallerKind,
+      agyCallerRole,
+      title: effectiveTitle,
+      cwd: effectiveCwd,
+      finalMessage,
+      filesChanged,
+      snapshotComplete,
+      usage,
+      durationMs: runRes.durationMs,
+      exitCode: runRes.exitCode,
+      activeSessionCount: callerSnapshot.activeSessionCount,
+      activeSessions: callerSnapshot.activeSessions,
+    };
+    if (!ok) {
+      result.error =
+        runRes.errorMessage || runRes.stderr || `codex exec exited with ${runRes.exitCode}`;
+    }
+    return result;
+  } catch (err) {
+    if (lockedSessionId) {
+      try {
+        withSessionLock(lockedSessionId, () => {
+          const current = loadBinding(lockedSessionId);
+          if (!current || isBindingTerminal(current) || current.activeRunId !== runId) return;
+          current.state = 'idle';
+          current.running = false;
+          current.activeRunId = null;
+          current.runningPid = null;
+          current.leaseExpiresAtMs = null;
+          current.revision = (current.revision || 0) + 1;
+          current.updatedAt = new Date().toISOString();
+          saveBindingAtomic(current);
+        });
+      } catch {
+        // ignore
+      }
+    }
+    throw err;
+  } finally {
+    try {
+      fs.rmSync(tmpLastMsg, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function dispatchCodexResume(rawParams = {}) {
+  const params = validateResumeParams(rawParams, { allowSignal: true });
+  const { sessionId, prompt, model, effort, timeoutMs, signal } = params;
+
+  // Phase 2 pre-flight readiness check: fail fast with structured errorCode before spawning codex exec resume
+  const envStatus = inspectCodexEnvironment();
+  if (!envStatus.ready) {
+    return {
+      ok: false,
+      sessionId,
+      errorCode: envStatus.reasonCode,
+      error: envStatus.remediation || 'Codex environment is not ready.',
+      setupStatus: envStatus,
+    };
+  }
+
+  const bin = requireCodexCliBinary();
+  const nativeRes = readNativeThreadsMap();
+  const nativeRow = nativeRes.status === 'ok' ? nativeRes.threads.get(sessionId) || null : null;
+
+  const existingPreview = loadBinding(sessionId);
+  const rawCwd = existingPreview?.cwd || nativeRow?.cwd;
+  if (!rawCwd) {
+    throw new Error(`Codex session not found: ${sessionId}`);
+  }
+
+  const resolvedCwd = normalizeDisplayPath(rawCwd);
+  if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+    throw new Error(`Session working directory does not exist: ${resolvedCwd}`);
+  }
+
+  const startedAt = new Date().toISOString();
+  const runId = crypto.randomUUID();
+  const leaseExpiresAtMs = Date.now() + timeoutMs + LEASE_GRACE_MS;
+
+  // Resolve fallback AGY meta only if binding doesn't exist yet
+  const fallbackAgyMeta = existingPreview ? null : await resolveAgyConversationMeta();
+
+  // Acquire per-session lock to validate state machine and claim run lease atomically
+  let priorTotals = null;
+  let priorRolloutTurnCount = null;
+  let beforeSnap;
+
+  withSessionLock(sessionId, () => {
+    if (hasSessionTombstone(sessionId)) {
+      throw new Error(`Cannot resume deleted session: ${sessionId}`);
+    }
+    let binding = loadBinding(sessionId);
+    if (isBindingTerminal(binding)) {
+      throw new Error(`Cannot resume archived or deleted session: ${sessionId}`);
+    }
+    if (nativeRow && Number(nativeRow.archived) !== 0) {
+      throw new Error(`Cannot resume natively archived session: ${sessionId}`);
+    }
+    if (resolveEffectiveRunning(binding)) {
+      throw new Error(
+        `Session ${sessionId} already has an active run (pid=${binding.runningPid}, runId=${binding.activeRunId})`,
+      );
+    }
+
+    const beforeRollout = nativeRow?.rollout_path
+      ? parseRolloutDetails(nativeRow.rollout_path)
+      : null;
+    if (beforeRollout?.exists && beforeRollout.usage.inputTokens > 0) {
+      priorTotals = {
+        input: beforeRollout.usage.inputTokens,
+        cached: beforeRollout.usage.cachedInputTokens,
+        output: beforeRollout.usage.outputTokens,
+      };
+      priorRolloutTurnCount = beforeRollout.truncated ? null : beforeRollout.turns.length;
+    } else if (Array.isArray(binding?.turns) && binding.turns.length > 0) {
+      // #8: Only derive fallback cumulative baseline if EVERY prior turn has known positive usage
+      const allPriorKnown = binding.turns.every(
+        (t) =>
+          t?.usage &&
+          typeof t.usage === 'object' &&
+          ((Number(t.usage.inputTokens) || 0) > 0 || (Number(t.usage.outputTokens) || 0) > 0),
+      );
+      if (allPriorKnown) {
+        const existingTurnsUsage = aggregateTurnsUsage(binding.turns);
+        if (existingTurnsUsage) {
+          priorTotals = {
+            input: existingTurnsUsage.inputTokens,
+            cached: existingTurnsUsage.cachedInputTokens,
+            output: existingTurnsUsage.outputTokens,
+          };
+        }
+      }
+    }
+
+    if (!binding) {
+      binding = {
+        sessionId,
+        title: nativeRow?.title || nativeRow?.name || sessionId,
+        cwd: resolvedCwd,
+        sandbox: parseSandboxPolicy(nativeRow?.sandbox_policy) || 'workspace-write',
+        model: nativeRow?.model || '',
+        effort: nativeRow?.reasoning_effort || '',
+        agyConversationId: fallbackAgyMeta?.rootConversationId || 'unbound',
+        agyRootConversationId: fallbackAgyMeta?.rootConversationId || 'unbound',
+        agyConversationTitle: fallbackAgyMeta?.title || '',
+        agyCallerKind: fallbackAgyMeta?.callerKind || 'unbound',
+        agyCallerRole: fallbackAgyMeta?.callerRole || '',
+        createdAt:
+          toIsoFromTimestamp(nativeRow?.created_at_ms || nativeRow?.created_at) || startedAt,
+        turns: [],
+        filesTouched: [],
+      };
+    }
+
+    binding.state = 'running';
+    binding.running = true;
+    binding.activeRunId = runId;
+    binding.runningPid = process.pid; // replaced with child.pid immediately on spawn
+    binding.leaseExpiresAtMs = leaseExpiresAtMs;
+    binding.archived = false;
+    binding.deleted = false;
+    binding.revision = (binding.revision || 0) + 1;
+    binding.updatedAt = startedAt;
+    saveBindingAtomic(binding);
+  });
+
+  const isGit = Boolean(detectGitRoot(resolvedCwd));
+  beforeSnap = captureWorkspaceSnapshot(resolvedCwd);
+
+  const tmpLastMsg = path.join(
+    os.tmpdir(),
+    `codex-hub-resume-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.txt`,
+  );
+
+  // ZERO-PREFIX-CLOBBER PROMPT CACHE GUARD:
+  // NEVER pass -C, -s, or -c sandbox_mode overrides on resume!
+  // ONLY pass -m or -c model_reasoning_effort when caller explicitly requested them.
+  const args = ['exec', 'resume', '--json', '-o', tmpLastMsg];
+  if (!isGit) args.push('--skip-git-repo-check');
+  if (model) args.push('-m', model);
+  if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
+  args.push(sessionId, '-');
+
+  try {
+    const runRes = await runCodexJsonlProcess({
+      bin,
+      args,
+      cwd: resolvedCwd,
+      prompt,
+      timeoutMs,
+      signal,
+      onSpawn: (pid) => {
+        withSessionLock(sessionId, () => {
+          const cur = loadBinding(sessionId);
+          if (!cur || isBindingTerminal(cur) || cur.activeRunId !== runId) return;
+          cur.runningPid = pid;
+          cur.revision = (cur.revision || 0) + 1;
+          saveBindingAtomic(cur);
+        });
+      },
+    });
+
+    const completedAt = new Date().toISOString();
+    const finalMessage = readTmpLastMessage(tmpLastMsg, runRes.lastAgentMessage);
+    const afterSnap = captureWorkspaceSnapshot(resolvedCwd);
+    const cmp = compareWorkspaceSnapshots(resolvedCwd, beforeSnap, afterSnap);
+    const snapshotComplete = Boolean(cmp.comparable && cmp.complete);
+    const filesChanged = cmp.filesChanged;
+
+    const updatedNativeRes = readNativeThreadsMap();
+    const updatedNative =
+      updatedNativeRes.status === 'ok'
+        ? updatedNativeRes.threads.get(sessionId) || nativeRow
+        : nativeRow;
+    const afterRollout = updatedNative?.rollout_path
+      ? parseRolloutDetails(updatedNative.rollout_path)
+      : null;
+
+    // P1-8: Strict single-turn delta accounting.
+    // Never backfill prior turn's lastUsage; never diff against an unreliable/partial baseline!
+    let usage = null;
+    let cumulativeUsage =
+      afterRollout?.exists && afterRollout.usage.inputTokens > 0
+        ? makeUsageObj(
+            afterRollout.usage.inputTokens,
+            afterRollout.usage.cachedInputTokens,
+            afterRollout.usage.outputTokens,
+          )
+        : null;
+
+    if (
+      priorTotals &&
+      afterRollout?.exists &&
+      afterRollout.usage.inputTokens > priorTotals.input &&
+      afterRollout.usage.cachedInputTokens >= priorTotals.cached &&
+      afterRollout.usage.outputTokens >= priorTotals.output
+    ) {
+      const dIn = afterRollout.usage.inputTokens - priorTotals.input;
+      const dCached = afterRollout.usage.cachedInputTokens - priorTotals.cached;
+      const dOut = afterRollout.usage.outputTokens - priorTotals.output;
+      usage = makeUsageObj(dIn, dCached, dOut, { source: 'rollout-delta' });
+    } else if (
+      typeof priorRolloutTurnCount === 'number' &&
+      afterRollout?.exists &&
+      !afterRollout.truncated &&
+      afterRollout.turns.length > priorRolloutTurnCount &&
+      afterRollout.turns[afterRollout.turns.length - 1]?.usage?.inputTokens > 0
+    ) {
+      const tUsage = afterRollout.turns[afterRollout.turns.length - 1].usage;
+      usage = makeUsageObj(tUsage.inputTokens, tUsage.cachedInputTokens, tUsage.outputTokens, {
+        source: 'rollout-turn',
+      });
+    } else if (
+      priorTotals &&
+      runRes.sawTurnCompletedUsage &&
+      runRes.usage &&
+      runRes.usage.inputTokens > priorTotals.input &&
+      runRes.usage.cachedInputTokens >= priorTotals.cached &&
+      runRes.usage.outputTokens >= priorTotals.output &&
+      (!afterRollout?.exists ||
+        afterRollout.usage.inputTokens === 0 ||
+        afterRollout.usage.inputTokens === priorTotals.input ||
+        runRes.usage.inputTokens === afterRollout.usage.inputTokens)
+    ) {
+      cumulativeUsage = runRes.usage;
+      usage = makeUsageObj(
+        runRes.usage.inputTokens - priorTotals.input,
+        runRes.usage.cachedInputTokens - priorTotals.cached,
+        runRes.usage.outputTokens - priorTotals.output,
+        { source: 'stdout-cumulative-delta' },
+      );
+    } else if (!runRes.sawTurnCompletedUsage && runRes.sawRecordUsage && runRes.usage) {
+      usage = makeUsageObj(
+        runRes.usage.inputTokens,
+        runRes.usage.cachedInputTokens,
+        runRes.usage.outputTokens,
+        { source: 'stdout-record-sum' },
+      );
+    }
+    // Otherwise usage stays `null` (unknown) — never copies previous turn's lastUsage.
+
+    let committedCumulative = cumulativeUsage;
+    withSessionLock(sessionId, () => {
+      // Terminal state / ownership guard: NEVER resurrect tombstoned, deleted, or archived sessions!
+      if (hasSessionTombstone(sessionId)) return;
+      const current = loadBinding(sessionId);
+      if (!current || isBindingTerminal(current)) return;
+      if (current.activeRunId !== runId) return;
+
+      const existingTurns = Array.isArray(current.turns) ? current.turns : [];
+      const turnIndex = existingTurns.length + 1;
+      const turn = {
+        turnIndex,
+        mode: 'resume',
+        runId,
+        prompt,
+        finalMessage,
+        exitCode: runRes.exitCode,
+        durationMs: runRes.durationMs,
+        startedAt,
+        completedAt,
+        usage,
+        filesChanged,
+        snapshotComplete,
+      };
+      const allTurns = [...existingTurns, turn];
+      if (!committedCumulative) {
+        committedCumulative = aggregateTurnsUsage(allTurns);
+      }
+
+      const finalBinding = {
+        ...current,
+        model: updatedNative?.model || model || current.model || '',
+        effort: updatedNative?.reasoning_effort || effort || current.effort || '',
+        gitBranch: updatedNative?.git_branch || current.gitBranch || null,
+        state: 'idle',
+        running: false,
+        activeRunId: null,
+        runningPid: null,
+        leaseExpiresAtMs: null,
+        archived: false,
+        deleted: false,
+        revision: (current.revision || 0) + 1,
+        updatedAt: completedAt,
+        turns: allTurns,
+        filesTouched: mergeFilesTouched(current.filesTouched, filesChanged, turnIndex),
+      };
+      saveBindingAtomic(finalBinding);
+    });
+
+    const ok = runRes.exitCode === 0;
+    const latestBinding = loadBinding(sessionId);
+    const callerSnapshot = getCallerActiveSessionsSnapshot(
+      latestBinding?.agyConversationId || latestBinding?.agyRootConversationId || '',
+    );
+    const result = {
+      ok,
+      sessionId,
+      finalMessage,
+      filesChanged,
+      snapshotComplete,
+      usage,
+      cumulativeUsage: committedCumulative,
+      durationMs: runRes.durationMs,
+      exitCode: runRes.exitCode,
+      activeSessionCount: callerSnapshot.activeSessionCount,
+      activeSessions: callerSnapshot.activeSessions,
+    };
+    if (!ok) {
+      result.error =
+        runRes.errorMessage || runRes.stderr || `codex exec resume exited with ${runRes.exitCode}`;
+    }
+    return result;
+  } catch (err) {
+    try {
+      withSessionLock(sessionId, () => {
+        const cur = loadBinding(sessionId);
+        if (!cur || isBindingTerminal(cur) || cur.activeRunId !== runId) return;
+        cur.state = 'idle';
+        cur.running = false;
+        cur.activeRunId = null;
+        cur.runningPid = null;
+        cur.leaseExpiresAtMs = null;
+        cur.revision = (cur.revision || 0) + 1;
+        cur.updatedAt = new Date().toISOString();
+        saveBindingAtomic(cur);
+      });
+    } catch {
+      // ignore
+    }
+    throw err;
+  } finally {
+    try {
+      fs.rmSync(tmpLastMsg, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function archiveCodexSession(sessionId, { signal } = {}) {
+  assertValidSessionId(sessionId);
+  const priorBinding = loadBinding(sessionId);
+  const ownerConvId = priorBinding?.agyConversationId || priorBinding?.agyRootConversationId || '';
+  const bin = requireCodexCliBinary();
+  const res = await execCodexAsync(bin, ['archive', sessionId], { timeoutMs: 30000, signal });
+
+  if (res.ok) {
+    withSessionLock(sessionId, () => {
+      const existing = loadBinding(sessionId);
+      if (existing && !existing.deleted) {
+        const now = new Date().toISOString();
+        existing.state = 'archived';
+        existing.running = false;
+        existing.activeRunId = null;
+        existing.runningPid = null;
+        existing.leaseExpiresAtMs = null;
+        existing.archived = true;
+        existing.archivedAt = now;
+        existing.revision = (existing.revision || 0) + 1;
+        existing.updatedAt = now;
+        saveBindingAtomic(existing);
+      }
+    });
+  }
+
+  const callerSnapshot = getCallerActiveSessionsSnapshot(ownerConvId);
+  return {
+    ok: res.ok,
+    sessionId,
+    exitCode: res.exitCode,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    activeSessionCount: callerSnapshot.activeSessionCount,
+    activeSessions: callerSnapshot.activeSessions,
+  };
+}
+
+/**
+ * P1-4: Safe delete — NEVER deletes the local binding file when native `codex delete --force`
+ * fails or times out! Returns explicit structured status:
+ * - 'completed': native deleted AND local binding removed (or already absent)
+ * - 'timeout-unverified': native command timed out; binding preserved intact
+ * - 'native-delete-failed': native delete returned non-zero; binding preserved intact
+ * - 'local-cleanup-pending': native deleted, local unlink failed; binding tombstoned
+ */
+export async function deleteCodexSession(sessionId, { signal } = {}) {
+  assertValidSessionId(sessionId);
+  const priorBinding = loadBinding(sessionId);
+  const ownerConvId = priorBinding?.agyConversationId || priorBinding?.agyRootConversationId || '';
+  const bin = requireCodexCliBinary();
+  const res = await execCodexAsync(bin, ['delete', '--force', sessionId], {
+    timeoutMs: 30000,
+    signal,
+  });
+
+  if (res.timedOut) {
+    return {
+      ok: false,
+      status: 'timeout-unverified',
+      sessionId,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      nativeDeleted: null,
+      bindingDeleted: false,
+      cleanupPending: false,
+    };
+  }
+
+  if (res.cancelled) {
+    return {
+      ok: false,
+      status: 'cancelled-unverified',
+      sessionId,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      nativeDeleted: null,
+      bindingDeleted: false,
+      cleanupPending: false,
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: 'native-delete-failed',
+      sessionId,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      nativeDeleted: false,
+      bindingDeleted: false,
+      cleanupPending: false,
+    };
+  }
+
+  let cleanupRes = { ok: true, existed: false, error: null };
+  withSessionLock(sessionId, () => {
+    // Blocker #5: Persist durable tombstone FIRST so late-finishing runs can NEVER resurrect the deleted binding
+    writeSessionTombstone(sessionId);
+    cleanupRes = removeBindingFileStrict(sessionId);
+    if (!cleanupRes.ok) {
+      // Write tombstone so session stays hidden and cannot be resurrected while cleanup is pending
+      try {
+        const existing = loadBinding(sessionId);
+        if (existing) {
+          existing.state = 'deleted';
+          existing.deleted = true;
+          existing.archived = true;
+          existing.running = false;
+          existing.activeRunId = null;
+          existing.runningPid = null;
+          existing.leaseExpiresAtMs = null;
+          existing.cleanupPending = true;
+          existing.revision = (existing.revision || 0) + 1;
+          existing.updatedAt = new Date().toISOString();
+          saveBindingAtomic(existing);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  if (!cleanupRes.ok) {
+    return {
+      ok: false,
+      status: 'local-cleanup-pending',
+      sessionId,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      error: cleanupRes.error,
+      nativeDeleted: true,
+      bindingDeleted: false,
+      cleanupPending: true,
+    };
+  }
+
+  const callerSnapshot = getCallerActiveSessionsSnapshot(ownerConvId);
+  return {
+    ok: true,
+    status: 'completed',
+    sessionId,
+    exitCode: res.exitCode,
+    stdout: res.stdout,
+    stderr: res.stderr,
+    nativeDeleted: true,
+    bindingDeleted: cleanupRes.existed,
+    cleanupPending: false,
+    activeSessionCount: callerSnapshot.activeSessionCount,
+    activeSessions: callerSnapshot.activeSessions,
+  };
+}

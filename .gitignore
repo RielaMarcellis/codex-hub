@@ -1,0 +1,24 @@
+# Secrets & local runtime state
+.env
+.env.*
+.codex/
+auth.json
+config.toml
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Build, dependencies, and temporary artifacts
+node_modules/
+scratch/
+tmp/
+*.tmp-*
+*.bak
+.codex-hub-manifest.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

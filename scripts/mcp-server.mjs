@@ -1,0 +1,862 @@
+#!/usr/bin/env node
+import {
+  DEFAULT_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  MIN_TIMEOUT_MS,
+  archiveCodexSession,
+  cancelAllActiveProcesses,
+  cancelAllActiveProcessesAsync,
+  deleteCodexSession,
+  dispatchCodexResume,
+  dispatchCodexRun,
+  getActiveDashboardState,
+  getActiveProcessCount,
+  runCodexDoctor,
+  validateListParams,
+  validateResumeParams,
+  validateRunParams,
+  validateSessionIdOnlyParams,
+} from './lib-codex-native.mjs';
+
+const SERVER_INFO = {
+  name: 'codex-hub',
+  version: '0.1.0',
+};
+
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+
+const MAX_HEADER_BYTES = 64 * 1024;
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_BUFFER_BYTES = 20 * 1024 * 1024;
+
+const TOOLS = [
+  {
+    name: 'codex_run',
+    description:
+      'Start a new native headless OpenAI Codex CLI session in the target directory. Streams JSONL internally (zero raw log pollution), tracks file changes via workspace snapshot diff, binds the session to the Antigravity conversation, and returns a compact structured summary.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['cwd', 'prompt'],
+      properties: {
+        cwd: {
+          type: 'string',
+          description: 'Absolute path to the target working directory.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Task instructions to delegate to Codex.',
+        },
+        title: {
+          type: 'string',
+          description: 'Short human-readable session title shown in the Codex Hub dashboard.',
+        },
+        agyConversationId: {
+          type: 'string',
+          description:
+            'Current Antigravity Conversation ID (e.g. from <user_information>) to bind this Codex session for the dashboard.',
+        },
+        agyConversationTitle: {
+          type: 'string',
+          description: 'Optional Antigravity conversation title override.',
+        },
+        sandbox: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access'],
+          default: 'workspace-write',
+          description: 'Codex sandbox mode (default: workspace-write). Use read-only for reviews/audits.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional Codex model override (leave omitted to use user config default).',
+        },
+        effort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high', 'xhigh'],
+          description: 'Optional reasoning effort override.',
+        },
+        worktree: {
+          type: 'boolean',
+          default: false,
+          description: 'Run inside a new managed Git worktree (Git repos only). Must be boolean.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: MIN_TIMEOUT_MS,
+          maximum: MAX_TIMEOUT_MS,
+          default: DEFAULT_TIMEOUT_MS,
+          description: `Execution timeout in milliseconds (${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS}, default: ${DEFAULT_TIMEOUT_MS}).`,
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_resume',
+    description:
+      'Resume an existing native Codex session by sessionId without overriding -C or -s, preserving prefix consistency for server-side Prompt Cache hits. Omit model/effort unless explicitly needed.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'prompt'],
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Existing Codex session UUID returned by codex_run or codex_list.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Follow-up prompt or fix instructions.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional model override. Omit to keep prefix consistency.',
+        },
+        effort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high', 'xhigh'],
+          description: 'Optional reasoning effort override. Omit to keep prefix consistency.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: MIN_TIMEOUT_MS,
+          maximum: MAX_TIMEOUT_MS,
+          default: DEFAULT_TIMEOUT_MS,
+          description: `Execution timeout in milliseconds (${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS}, default: ${DEFAULT_TIMEOUT_MS}).`,
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_list',
+    description:
+      'List active (alive, non-archived, non-deleted) Codex Hub sessions grouped by Antigravity conversation, merged with native ~/.codex/state_5.sqlite.',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        agyConversationId: {
+          type: 'string',
+          description: 'Optional Antigravity conversation ID to populate currentSessions.',
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'current'],
+          default: 'all',
+          description: 'Return all active groups ("all") or only currentSessions ("current").',
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_archive',
+    description:
+      'Archive a completed Codex session using native `codex archive <sessionId>` and immediately hide it from active Codex Hub dashboard views.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Codex session UUID to archive.',
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_delete',
+    description:
+      'Permanently delete a Codex session using native `codex delete --force <sessionId>`. Keeps binding intact if native delete fails or times out.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Codex session UUID to permanently delete.',
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_doctor',
+    description:
+      'Run diagnostics on Node.js runtime, headless codex-cli binary resolution, startup latency, ChatGPT login status, ~/.codex/state_5.sqlite readability, and binding storage.',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+  },
+];
+
+// Connection-locked framing mode ('ndjson' | 'content-length' | null)
+let framingMode = null;
+let streamClosed = false;
+let shuttingDown = false;
+let discardingOversizedLine = false;
+
+const inFlightRequests = new Map();
+
+function logErr(msg) {
+  process.stderr.write(`[codex-hub mcp] ${msg}\n`);
+}
+
+function sendRpc(payload) {
+  if (shuttingDown && process.stdout.destroyed) return;
+  const json = JSON.stringify(payload);
+  try {
+    if (framingMode === 'content-length') {
+      const bytes = Buffer.byteLength(json, 'utf8');
+      process.stdout.write(`Content-Length: ${bytes}\r\n\r\n${json}`);
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  } catch (err) {
+    logErr(`stdout write error: ${err?.message || err}`);
+  }
+}
+
+function sendResult(id, result) {
+  sendRpc({ jsonrpc: '2.0', id, result });
+}
+
+function sendError(id, code, message, data) {
+  const errObj = { code, message };
+  if (data !== undefined) errObj.data = data;
+  sendRpc({ jsonrpc: '2.0', id, error: errObj });
+}
+
+function formatToolResult(result, forceError = false) {
+  const isError = forceError || result?.ok === false;
+  return {
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(result, null, 2),
+      },
+    ],
+    structuredContent: result,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+function negotiateProtocolVersion(requested) {
+  if (typeof requested === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)) {
+    return requested;
+  }
+  return DEFAULT_PROTOCOL_VERSION;
+}
+
+async function handleToolCall(name, args = {}, signal) {
+  switch (name) {
+    case 'codex_run': {
+      const validated = validateRunParams(args, { allowSignal: false });
+      const res = await dispatchCodexRun({ ...validated, signal });
+      return formatToolResult(res);
+    }
+    case 'codex_resume': {
+      const validated = validateResumeParams(args, { allowSignal: false });
+      const res = await dispatchCodexResume({ ...validated, signal });
+      return formatToolResult(res);
+    }
+    case 'codex_list': {
+      const validated = validateListParams(args);
+      const state = getActiveDashboardState(validated.agyConversationId);
+      if (validated.scope === 'current') {
+        return formatToolResult({
+          ok: true,
+          currentConversationId: state.currentConversationId,
+          stale: state.stale,
+          sqliteStatus: state.sqliteStatus,
+          currentSessions: state.currentSessions,
+          stats: state.stats,
+          codexStatus: state.codexStatus,
+        });
+      }
+      return formatToolResult({ ok: true, ...state });
+    }
+    case 'codex_archive': {
+      const { sessionId } = validateSessionIdOnlyParams(args, 'codex_archive');
+      const res = await archiveCodexSession(sessionId, { signal });
+      return formatToolResult(res);
+    }
+    case 'codex_delete': {
+      const { sessionId } = validateSessionIdOnlyParams(args, 'codex_delete');
+      const res = await deleteCodexSession(sessionId, { signal });
+      return formatToolResult(res);
+    }
+    case 'codex_doctor': {
+      if (args && typeof args === 'object' && Object.keys(args).length > 0) {
+        throw new Error(`Unknown parameter "${Object.keys(args)[0]}" for codex_doctor`);
+      }
+      const res = await runCodexDoctor();
+      return formatToolResult(res);
+    }
+    default:
+      throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
+  }
+}
+
+function requestKey(id) {
+  return `${typeof id}:${String(id)}`;
+}
+
+async function handleMessage(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    sendError(null, -32600, 'Invalid Request: payload must be a JSON object');
+    return;
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+  const { id, method, params } = msg;
+
+  if (typeof method !== 'string' || !method) {
+    if (hasId) sendError(id, -32600, 'Invalid Request: missing method');
+    return;
+  }
+
+  // Notifications have no id and MUST NOT receive a response
+  if (!hasId) {
+    if (method === 'notifications/cancelled' && params && params.requestId !== undefined) {
+      const ctrl = inFlightRequests.get(requestKey(params.requestId));
+      if (ctrl) ctrl.abort('client-cancelled');
+    }
+    return;
+  }
+
+  // Regression 3: Reject duplicate in-flight JSON-RPC id instead of overwriting active controller
+  const reqKey = requestKey(id);
+  if (inFlightRequests.has(reqKey)) {
+    sendError(id, -32600, `Duplicate in-flight request id: ${String(id)}`);
+    return;
+  }
+
+  const controller = new AbortController();
+  inFlightRequests.set(reqKey, controller);
+
+  try {
+    switch (method) {
+      case 'initialize': {
+        const negotiated = negotiateProtocolVersion(params?.protocolVersion);
+        sendResult(id, {
+          protocolVersion: negotiated,
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: SERVER_INFO,
+        });
+        return;
+      }
+      case 'ping': {
+        sendResult(id, {});
+        return;
+      }
+      case 'tools/list': {
+        sendResult(id, { tools: TOOLS });
+        return;
+      }
+      case 'tools/call': {
+        const toolName = params?.name;
+        const toolArgs =
+          params?.arguments === undefined
+            ? {}
+            : params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+              ? params.arguments
+              : null;
+        if (!toolName || typeof toolName !== 'string') {
+          sendError(id, -32602, 'Invalid params: missing tool name');
+          return;
+        }
+        if (toolArgs === null) {
+          sendError(id, -32602, 'Invalid params: arguments must be an object');
+          return;
+        }
+        try {
+          const toolResult = await handleToolCall(toolName, toolArgs, controller.signal);
+          sendResult(id, toolResult);
+        } catch (err) {
+          if (err && err.code === -32602) {
+            sendError(id, -32602, err.message);
+          } else {
+            sendResult(
+              id,
+              formatToolResult({ ok: false, error: err?.message || String(err) }, true),
+            );
+          }
+        }
+        return;
+      }
+      default: {
+        sendError(id, -32601, `Method not found: ${String(method)}`);
+        return;
+      }
+    }
+  } catch (err) {
+    logErr(`Unhandled error for method ${String(method)}: ${err?.stack || err}`);
+    sendError(id, -32603, err?.message || 'Internal error');
+  } finally {
+    // Only delete if this exact controller is still registered under reqKey
+    if (inFlightRequests.get(reqKey) === controller) {
+      inFlightRequests.delete(reqKey);
+    }
+  }
+}
+
+// ============================================================================
+// Bounded Chunked Byte Queue with Persistent O(n) Scan Cursor
+// ============================================================================
+
+class ByteQueue {
+  constructor() {
+    this.chunks = [];
+    this.headOffset = 0;
+    this.length = 0;
+    this.scanChunkIdx = 0;
+    this.scanChunkPos = 0;
+    this.scannedBytes = 0;
+  }
+
+  resetScanCursor() {
+    this.scanChunkIdx = 0;
+    this.scanChunkPos = this.headOffset;
+    this.scannedBytes = 0;
+  }
+
+  push(buf) {
+    if (!buf || buf.length === 0) return;
+    this.chunks.push(buf);
+    this.length += buf.length;
+  }
+
+  clear() {
+    this.chunks.length = 0;
+    this.headOffset = 0;
+    this.length = 0;
+    this.resetScanCursor();
+  }
+
+  skipLeadingCrLf() {
+    let skipped = false;
+    while (this.length > 0) {
+      const head = this.chunks[0];
+      while (
+        this.headOffset < head.length &&
+        (head[this.headOffset] === 10 || head[this.headOffset] === 13)
+      ) {
+        this.headOffset++;
+        this.length--;
+        skipped = true;
+      }
+      if (this.headOffset >= head.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      } else {
+        break;
+      }
+    }
+    if (skipped) this.resetScanCursor();
+  }
+
+  peekAscii(maxBytes) {
+    const take = Math.min(maxBytes, this.length);
+    if (take <= 0) return '';
+    const out = Buffer.allocUnsafe(take);
+    let copied = 0;
+    for (let i = 0; i < this.chunks.length && copied < take; i++) {
+      const chunk = this.chunks[i];
+      const start = i === 0 ? this.headOffset : 0;
+      const avail = chunk.length - start;
+      const n = Math.min(avail, take - copied);
+      chunk.copy(out, copied, start, start + n);
+      copied += n;
+    }
+    return out.toString('ascii');
+  }
+
+  indexOfByte(byte, maxScan = this.length) {
+    const limit = Math.min(maxScan, this.length);
+    let pos = 0;
+    for (let i = 0; i < this.chunks.length && pos < limit; i++) {
+      const chunk = this.chunks[i];
+      const start = i === 0 ? this.headOffset : 0;
+      const end = Math.min(chunk.length, start + (limit - pos));
+      const found = chunk.indexOf(byte, start);
+      if (found !== -1 && found < end) {
+        return pos + (found - start);
+      }
+      pos += end - start;
+    }
+    return -1;
+  }
+
+  /**
+   * Persistent incremental newline scan: resumes where the previous scan left off
+   * so chunked long NDJSON lines take O(n) total time instead of O(n^2).
+   */
+  findNewlineIncremental(maxScan = this.length) {
+    const limit = Math.min(maxScan, this.length);
+    if (this.scannedBytes >= limit) return -1;
+
+    if (this.scanChunkIdx === 0 && this.scanChunkPos < this.headOffset) {
+      this.scanChunkPos = this.headOffset;
+    }
+
+    while (this.scanChunkIdx < this.chunks.length && this.scannedBytes < limit) {
+      const chunk = this.chunks[this.scanChunkIdx];
+      const start = this.scanChunkPos;
+      const remaining = limit - this.scannedBytes;
+      const end = Math.min(chunk.length, start + remaining);
+      const found = chunk.indexOf(10, start);
+      if (found !== -1 && found < end) {
+        return this.scannedBytes + (found - start);
+      }
+      this.scannedBytes += end - start;
+      if (end >= chunk.length) {
+        this.scanChunkIdx++;
+        this.scanChunkPos = 0;
+      } else {
+        this.scanChunkPos = end;
+      }
+    }
+    return -1;
+  }
+
+  consumeBuffer(count) {
+    const take = Math.min(count, this.length);
+    if (take <= 0) return Buffer.alloc(0);
+    if (this.chunks.length > 0 && this.chunks[0].length - this.headOffset >= take) {
+      const slice = this.chunks[0].subarray(this.headOffset, this.headOffset + take);
+      this.headOffset += take;
+      this.length -= take;
+      if (this.headOffset >= this.chunks[0].length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+      this.resetScanCursor();
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(take);
+    let copied = 0;
+    while (copied < take && this.chunks.length > 0) {
+      const head = this.chunks[0];
+      const avail = head.length - this.headOffset;
+      const n = Math.min(avail, take - copied);
+      head.copy(out, copied, this.headOffset, this.headOffset + n);
+      copied += n;
+      this.headOffset += n;
+      this.length -= n;
+      if (this.headOffset >= head.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+    }
+    this.resetScanCursor();
+    return out;
+  }
+
+  discard(count) {
+    let rem = Math.min(count, this.length);
+    if (rem <= 0) return;
+    while (rem > 0 && this.chunks.length > 0) {
+      const head = this.chunks[0];
+      const avail = head.length - this.headOffset;
+      if (rem >= avail) {
+        rem -= avail;
+        this.length -= avail;
+        this.chunks.shift();
+        this.headOffset = 0;
+      } else {
+        this.headOffset += rem;
+        this.length -= rem;
+        rem = 0;
+      }
+    }
+    this.resetScanCursor();
+  }
+}
+
+const queue = new ByteQueue();
+
+function dispatchRawJson(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(raw);
+  } catch (err) {
+    logErr(`JSON parse error: ${err.message}`);
+    sendError(null, -32700, 'Parse error');
+    return;
+  }
+  handleMessage(msg).catch((err) => {
+    logErr(`Async handler error: ${err?.stack || err}`);
+  });
+}
+
+function abortFatalStream(message) {
+  logErr(`Fatal framing error: ${message}`);
+  sendError(null, -32600, message);
+  streamClosed = true;
+  queue.clear();
+  shutdownServer('framing-error', 1);
+}
+
+function processQueue() {
+  while (!streamClosed && queue.length > 0) {
+    // Handle oversized NDJSON discard recovery cleanly
+    if (discardingOversizedLine) {
+      const nlIdx = queue.indexOfByte(10);
+      if (nlIdx === -1) {
+        queue.clear();
+        return;
+      }
+      queue.discard(nlIdx + 1);
+      discardingOversizedLine = false;
+      continue;
+    }
+
+    if (framingMode === null) {
+      queue.skipLeadingCrLf();
+      if (queue.length === 0) return;
+
+      // Peek enough bytes to decide framing mode ONCE for this connection
+      const head = queue.peekAscii(20);
+      if (head[0] === '{' || head[0] === '[') {
+        framingMode = 'ndjson';
+      } else if (/^content-length\s*:/i.test(head)) {
+        framingMode = 'content-length';
+      } else if (
+        head.length < 15 &&
+        'content-length:'.startsWith(head.toLowerCase())
+      ) {
+        // Wait for remaining header prefix bytes unless newline arrives
+        if (queue.indexOfByte(10) === -1) return;
+        framingMode = 'ndjson';
+      } else {
+        // Default to NDJSON so malformed non-JSON lines return -32700 and recover cleanly
+        framingMode = 'ndjson';
+      }
+    }
+
+    if (framingMode === 'content-length') {
+      const peekLen = Math.min(queue.length, MAX_HEADER_BYTES + 4);
+      const headerProbe = queue.peekAscii(peekLen);
+      let sepIdx = headerProbe.indexOf('\r\n\r\n');
+      let sepLen = 4;
+      if (sepIdx === -1) {
+        sepIdx = headerProbe.indexOf('\n\n');
+        sepLen = 2;
+      }
+      if (sepIdx === -1) {
+        if (queue.length > MAX_HEADER_BYTES) {
+          abortFatalStream(`MCP Content-Length header exceeds ${MAX_HEADER_BYTES} bytes`);
+        }
+        return;
+      }
+      if (sepIdx > MAX_HEADER_BYTES) {
+        abortFatalStream(`MCP Content-Length header exceeds ${MAX_HEADER_BYTES} bytes`);
+        return;
+      }
+
+      const headerStr = headerProbe.slice(0, sepIdx);
+      const match = /^content-length\s*:\s*(\d+)\s*$/im.exec(headerStr);
+      if (!match) {
+        abortFatalStream('Malformed or missing Content-Length header');
+        return;
+      }
+      const contentLen = Number.parseInt(match[1], 10);
+      if (!Number.isSafeInteger(contentLen) || contentLen <= 0 || contentLen > MAX_BODY_BYTES) {
+        abortFatalStream(
+          `Content-Length ${match[1]} out of allowed range (1..${MAX_BODY_BYTES})`,
+        );
+        return;
+      }
+
+      const totalFrameBytes = sepIdx + sepLen + contentLen;
+      if (queue.length < totalFrameBytes) {
+        if (queue.length > MAX_TOTAL_BUFFER_BYTES) {
+          abortFatalStream(`Input buffer limit (${MAX_TOTAL_BUFFER_BYTES} bytes) exceeded`);
+        }
+        return;
+      }
+
+      queue.discard(sepIdx + sepLen);
+      const bodyStr = queue.consumeBuffer(contentLen).toString('utf8');
+      dispatchRawJson(bodyStr);
+      continue;
+    }
+
+    // NDJSON mode (locked) — O(n) incremental newline scan
+    queue.skipLeadingCrLf();
+    if (queue.length === 0) return;
+
+    const nlIdx = queue.findNewlineIncremental(MAX_LINE_BYTES + 1);
+    if (nlIdx === -1) {
+      if (queue.length > MAX_LINE_BYTES) {
+        logErr(`Oversized NDJSON frame (> ${MAX_LINE_BYTES} bytes); discarding until newline`);
+        sendError(null, -32600, `Frame exceeds maximum line size of ${MAX_LINE_BYTES} bytes`);
+        const actualNl = queue.indexOfByte(10);
+        if (actualNl !== -1) {
+          queue.discard(actualNl + 1);
+          continue;
+        }
+        queue.clear();
+        discardingOversizedLine = true;
+      }
+      return;
+    }
+
+    const lineStr = queue.consumeBuffer(nlIdx).toString('utf8').trim();
+    queue.discard(1); // consume '\n'
+    if (!lineStr) continue;
+    dispatchRawJson(lineStr);
+  }
+}
+
+const SHUTDOWN_CANCEL_GRACE_MS = 2000;
+
+function cancelAllInFlight(reason) {
+  for (const [, ctrl] of inFlightRequests.entries()) {
+    try {
+      ctrl.abort(reason);
+    } catch {
+      // ignore
+    }
+  }
+  cancelAllActiveProcesses(reason);
+}
+
+async function shutdownServer(reason, exitCode = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const [, ctrl] of inFlightRequests.entries()) {
+    try {
+      ctrl.abort(reason);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    await cancelAllActiveProcessesAsync(reason, SHUTDOWN_CANCEL_GRACE_MS);
+  } catch {
+    // ignore
+  }
+  process.exit(exitCode);
+}
+
+process.stdin.on('data', (chunk) => {
+  if (streamClosed) return;
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+  if (discardingOversizedLine) {
+    // Fast-path discard without retaining bytes in memory
+    const nl = buf.indexOf(10);
+    if (nl === -1) return;
+    discardingOversizedLine = false;
+    const rest = buf.subarray(nl + 1);
+    if (rest.length > 0) {
+      queue.push(rest);
+      processQueue();
+    }
+    return;
+  }
+
+  if (queue.length + buf.length > MAX_TOTAL_BUFFER_BYTES && framingMode === 'content-length') {
+    abortFatalStream(`Input buffer limit (${MAX_TOTAL_BUFFER_BYTES} bytes) exceeded`);
+    return;
+  }
+
+  queue.push(buf);
+  processQueue();
+});
+
+process.stdin.on('end', () => {
+  streamClosed = true;
+  if (!discardingOversizedLine && framingMode !== 'content-length' && queue.length > 0) {
+    if (queue.length <= MAX_LINE_BYTES) {
+      const rest = queue.consumeBuffer(queue.length).toString('utf8').trim();
+      if (rest) dispatchRawJson(rest);
+    } else {
+      sendError(null, -32600, `Frame exceeds maximum line size of ${MAX_LINE_BYTES} bytes`);
+      queue.clear();
+    }
+  }
+  // Cancel any long-running child tasks on host stdin EOF and await bounded cancellation grace
+  for (const [, ctrl] of inFlightRequests.entries()) {
+    try {
+      ctrl.abort('stdin-eof');
+    } catch {
+      // ignore
+    }
+  }
+  if (getActiveProcessCount() > 0) {
+    cancelAllActiveProcessesAsync('stdin-eof', SHUTDOWN_CANCEL_GRACE_MS).catch(() => {});
+  } else {
+    cancelAllActiveProcesses('stdin-eof');
+  }
+});
+
+process.stdin.on('close', () => {
+  cancelAllInFlight('stdin-close');
+});
+
+process.stdin.on('error', (err) => {
+  logErr(`stdin error: ${err.message}`);
+  cancelAllInFlight('stdin-error');
+});
+
+process.stdout.on('error', (err) => {
+  if (err && err.code === 'EPIPE') {
+    shutdownServer('stdout-epipe', 0);
+  } else {
+    logErr(`stdout error: ${err?.message || err}`);
+  }
+});
+
+process.on('SIGINT', () => shutdownServer('SIGINT', 0));
+process.on('SIGTERM', () => shutdownServer('SIGTERM', 0));
+
+process.on('uncaughtException', (err) => {
+  logErr(`uncaughtException: ${err?.stack || err}`);
+});
+
+process.on('unhandledRejection', (err) => {
+  logErr(`unhandledRejection: ${err?.stack || err}`);
+});

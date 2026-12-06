@@ -1,0 +1,14 @@
+{
+  "name": "codex-hub",
+  "displayName": "Codex Hub · 原生会话调度台",
+  "version": "0.1.0",
+  "description": "零依赖极速桥接 Antigravity 与本机无头 OpenAI codex-cli：热驻留 stdio MCP 零中间商直连、原生 ~/.codex 会话与 Prompt Cache 保护、双一级菜单官方 Sidecar Dashboard 与产出文件快照追踪。",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/ScourgeStorm1/codex-hub",
+  "repository": "https://github.com/ScourgeStorm1/codex-hub",
+  "suggestedPrompts": [
+    "诊断本机 Codex Hub 与 codex-cli 连接及登录状态",
+    "把当前仓库的代码审查任务交给 Codex 执行并汇总改动",
+    "打开 Codex Hub 调度台查看当前对话与全局活跃会话"
+  ]
+}

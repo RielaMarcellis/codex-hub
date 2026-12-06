@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "codex_hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "timeoutSeconds": 1260
+    }
+  }
+}
