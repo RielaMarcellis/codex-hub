@@ -675,10 +675,13 @@ async function main() {
       assert.ok(
         html.includes('__ANTIGRAVITY_SIDECAR_CONFIG__') &&
           html.includes('app.apiError') &&
-          html.includes("ev.data.type === 'theme-change'"),
-        'index.html missing Antigravity SafeContentFrame config, fail-loud API error banner, or direct theme-change sync',
+          html.includes("ev.data.type === 'theme-change'") &&
+          html.includes('pane-resizer') &&
+          html.includes('btn-toggle-sidebar') &&
+          html.includes('function renderMarkdown'),
+        'index.html missing SafeContentFrame config, fail-loud error banner, theme-change sync, resizable/collapsible split pane, or GFM Markdown renderer',
       );
-      return `entrypoint=${view.entrypoint}, zero-CDN + conditional onboarding + fail-loud host contract verified`;
+      return `entrypoint=${view.entrypoint}, zero-CDN + onboarding + fail-loud host contract + GFM Markdown + resizable/collapsible sidebar verified`;
     });
 
     await runCheck('1.Static', 'Export contract match between lib-codex-native.mjs and sidecars/dashboard/main.mjs', () => {

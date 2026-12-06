@@ -266,16 +266,41 @@ function sendError(id, code, message, data) {
   sendRpc({ jsonrpc: '2.0', id, error: errObj });
 }
 
+const MAX_MCP_FINAL_MESSAGE_CHARS = 12000;
+const MCP_FINAL_MESSAGE_HEAD_CHARS = 8000;
+const MCP_FINAL_MESSAGE_TAIL_CHARS = 2500;
+
+function shapeMcpToolPayload(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  if (typeof result.finalMessage !== 'string' || result.finalMessage.length <= MAX_MCP_FINAL_MESSAGE_CHARS) {
+    return result;
+  }
+  const fullLen = result.finalMessage.length;
+  const omitted = fullLen - MCP_FINAL_MESSAGE_HEAD_CHARS - MCP_FINAL_MESSAGE_TAIL_CHARS;
+  const head = result.finalMessage.slice(0, MCP_FINAL_MESSAGE_HEAD_CHARS);
+  const tail = result.finalMessage.slice(-MCP_FINAL_MESSAGE_TAIL_CHARS);
+  const sidHint = result.sessionId ? ` (sessionId=${result.sessionId})` : '';
+  const truncatedMessage =
+    `${head}\n\n... [MCP 上下文保护：已省略中间 ${omitted} 字符，完整回复共 ${fullLen} 字符，已原样保存至本地 bindings 与 Codex Hub 侧边栏${sidHint}] ...\n\n${tail}`;
+  return {
+    ...result,
+    finalMessage: truncatedMessage,
+    finalMessageTruncated: true,
+    finalMessageTotalChars: fullLen,
+  };
+}
+
 function formatToolResult(result, forceError = false) {
   const isError = forceError || result?.ok === false;
+  const payload = shapeMcpToolPayload(result);
   return {
     content: [
       {
         type: 'text',
-        text: JSON.stringify(result, null, 2),
+        text: JSON.stringify(payload),
       },
     ],
-    structuredContent: result,
+    structuredContent: payload,
     ...(isError ? { isError: true } : {}),
   };
 }

@@ -253,6 +253,13 @@
 
     @keyframes ch-spin { to { rotate: 360deg; } }
 
+    .icon-btn.is-active {
+      color: var(--ch-accent);
+      background: var(--ch-accent-soft);
+    }
+
+    .sidebar-toggle-btn { display: none; }
+
     .workspace {
       display: flex;
       flex: 1 1 auto;
@@ -276,12 +283,66 @@
     .workspace.has-selection .list-pane { display: none; }
     .workspace.has-selection .detail-pane { display: flex; }
 
+    .resizer {
+      display: none;
+      position: relative;
+      flex: 0 0 1px;
+      background: var(--ch-line);
+      cursor: col-resize;
+      user-select: none;
+      touch-action: none;
+      z-index: 4;
+    }
+
+    .resizer::before {
+      content: "";
+      position: absolute;
+      inset: 0 -4px;
+      cursor: col-resize;
+    }
+
+    .resizer::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: -1px;
+      width: 3px;
+      background: transparent;
+      transition: background-color 120ms ease;
+    }
+
+    .resizer:hover::after,
+    .resizer.is-dragging::after,
+    .resizer:focus-visible::after {
+      background: var(--ch-accent);
+    }
+
+    .resizer.is-snap-collapse::after {
+      background: var(--ch-warn);
+    }
+
+    .workspace.is-resizing {
+      user-select: none;
+      cursor: col-resize;
+    }
+
     @container ch-shell (min-width: 740px) {
+      .sidebar-toggle-btn { display: inline-grid; }
+
       .workspace .list-pane,
       .workspace.has-selection .list-pane {
         display: flex;
-        flex: 0 0 clamp(300px, 36%, 380px);
-        border-right: 1px solid var(--ch-line);
+        flex: 0 0 var(--list-width, clamp(280px, 34%, 360px));
+        max-width: calc(100% - 320px);
+      }
+
+      .workspace .resizer { display: block; }
+
+      .workspace.is-sidebar-collapsed .list-pane,
+      .workspace.is-sidebar-collapsed.has-selection .list-pane,
+      .workspace.is-sidebar-collapsed .resizer {
+        display: none;
       }
 
       .workspace .detail-pane,
@@ -1890,6 +1951,9 @@
 
   <div class="app">
     <header class="topbar">
+      <button type="button" id="btn-toggle-sidebar" class="icon-btn sidebar-toggle-btn" title="收起左侧会话列表" aria-label="收起或展开左侧会话列表" aria-pressed="false">
+        <svg class="i" aria-hidden="true" focusable="false"><use href="#i-panel"></use></svg>
+      </button>
       <div class="brand">
         <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
           <path d="M10.4 12h3.2"></path>
@@ -1928,6 +1992,8 @@
           <div id="panel-overview" class="tabpanel" role="tabpanel" aria-labelledby="tab-overview" hidden></div>
         </div>
       </section>
+
+      <div id="pane-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整会话列表宽度（双击复位，拖至最左自动收起）" title="拖动调整宽度 · 双击复位" tabindex="0"></div>
 
       <section id="detail-pane" class="detail-pane" aria-label="会话详情"></section>
     </main>
@@ -1986,9 +2052,21 @@
         pollTimer: null,
         pollInFlight: false,
         toastTimer: null,
+        sidebarCollapsed: false,
+        sidebarWidth: null,
       };
 
+      var STORAGE_KEY_WIDTH = 'codex-hub:list-width';
+      var STORAGE_KEY_COLLAPSED = 'codex-hub:sidebar-collapsed';
+      var MIN_LIST_WIDTH = 200;
+      var MAX_LIST_WIDTH = 560;
+      var SNAP_COLLAPSE_PX = 140;
+      var MIN_DETAIL_WIDTH = 320;
+
       var elWorkspace = document.getElementById('workspace');
+      var elListPane = elWorkspace ? elWorkspace.querySelector('.list-pane') : null;
+      var elPaneResizer = document.getElementById('pane-resizer');
+      var elBtnToggleSidebar = document.getElementById('btn-toggle-sidebar');
       var elListScroller = document.getElementById('list-scroller');
       var elPanelCurrent = document.getElementById('panel-current');
       var elPanelOverview = document.getElementById('panel-overview');
@@ -3423,14 +3501,163 @@
         );
       }
 
+      function readStoredPref(key) {
+        try { return window.localStorage.getItem(key); } catch (_) { return null; }
+      }
+
+      function writeStoredPref(key, val) {
+        try {
+          if (val == null) window.localStorage.removeItem(key);
+          else window.localStorage.setItem(key, String(val));
+        } catch (_) {}
+      }
+
+      function clampSidebarWidth(px) {
+        var wsWidth = elWorkspace ? elWorkspace.getBoundingClientRect().width : 0;
+        var maxByContainer = wsWidth > 0 ? Math.max(MIN_LIST_WIDTH, Math.floor(wsWidth - MIN_DETAIL_WIDTH)) : MAX_LIST_WIDTH;
+        var upper = Math.min(MAX_LIST_WIDTH, maxByContainer);
+        return Math.max(MIN_LIST_WIDTH, Math.min(upper, Math.round(px)));
+      }
+
+      function applySidebarLayout() {
+        if (!elWorkspace) return;
+        elWorkspace.classList.toggle('is-sidebar-collapsed', Boolean(app.sidebarCollapsed));
+        if (app.sidebarWidth != null && Number.isFinite(app.sidebarWidth)) {
+          elWorkspace.style.setProperty('--list-width', clampSidebarWidth(app.sidebarWidth) + 'px');
+        } else {
+          elWorkspace.style.removeProperty('--list-width');
+        }
+        if (elBtnToggleSidebar) {
+          var collapsed = Boolean(app.sidebarCollapsed);
+          elBtnToggleSidebar.classList.toggle('is-active', collapsed);
+          elBtnToggleSidebar.setAttribute('aria-pressed', collapsed ? 'true' : 'false');
+          elBtnToggleSidebar.title = collapsed ? '展开左侧会话列表' : '收起左侧会话列表';
+        }
+      }
+
+      function setSidebarCollapsed(nextCollapsed, persist) {
+        app.sidebarCollapsed = Boolean(nextCollapsed);
+        if (persist !== false) {
+          writeStoredPref(STORAGE_KEY_COLLAPSED, app.sidebarCollapsed ? '1' : '0');
+        }
+        applySidebarLayout();
+        if (!app.selectedSessionId) renderDetailPane();
+      }
+
+      function setSidebarWidth(px, persist) {
+        if (px == null) {
+          app.sidebarWidth = null;
+          if (persist !== false) writeStoredPref(STORAGE_KEY_WIDTH, null);
+        } else {
+          app.sidebarWidth = clampSidebarWidth(px);
+          if (persist !== false) writeStoredPref(STORAGE_KEY_WIDTH, app.sidebarWidth);
+        }
+        applySidebarLayout();
+      }
+
+      function initSidebarSplitPane() {
+        var savedW = Number(readStoredPref(STORAGE_KEY_WIDTH));
+        if (Number.isFinite(savedW) && savedW >= MIN_LIST_WIDTH && savedW <= MAX_LIST_WIDTH) {
+          app.sidebarWidth = savedW;
+        }
+        app.sidebarCollapsed = readStoredPref(STORAGE_KEY_COLLAPSED) === '1';
+        applySidebarLayout();
+
+        if (elBtnToggleSidebar) {
+          elBtnToggleSidebar.addEventListener('click', function () {
+            setSidebarCollapsed(!app.sidebarCollapsed, true);
+          });
+        }
+
+        if (elPaneResizer) {
+          var dragState = null;
+
+          elPaneResizer.addEventListener('pointerdown', function (ev) {
+            if (ev.button !== 0 || !elWorkspace || !elListPane) return;
+            ev.preventDefault();
+            var wsRect = elWorkspace.getBoundingClientRect();
+            dragState = {
+              pointerId: ev.pointerId,
+              wsLeft: wsRect.left,
+              snapCollapse: false,
+            };
+            elWorkspace.classList.add('is-resizing');
+            elPaneResizer.classList.add('is-dragging');
+            try { elPaneResizer.setPointerCapture(ev.pointerId); } catch (_) {}
+          });
+
+          elPaneResizer.addEventListener('pointermove', function (ev) {
+            if (!dragState || ev.pointerId !== dragState.pointerId) return;
+            var rawW = ev.clientX - dragState.wsLeft;
+            if (rawW < SNAP_COLLAPSE_PX) {
+              dragState.snapCollapse = true;
+              elPaneResizer.classList.add('is-snap-collapse');
+            } else {
+              dragState.snapCollapse = false;
+              elPaneResizer.classList.remove('is-snap-collapse');
+              setSidebarWidth(rawW, false);
+            }
+          });
+
+          var finishDrag = function (ev) {
+            if (!dragState || ev.pointerId !== dragState.pointerId) return;
+            var shouldCollapse = dragState.snapCollapse;
+            dragState = null;
+            elWorkspace.classList.remove('is-resizing');
+            elPaneResizer.classList.remove('is-dragging', 'is-snap-collapse');
+            try { elPaneResizer.releasePointerCapture(ev.pointerId); } catch (_) {}
+            if (shouldCollapse) {
+              setSidebarCollapsed(true, true);
+            } else if (app.sidebarWidth != null) {
+              writeStoredPref(STORAGE_KEY_WIDTH, app.sidebarWidth);
+            }
+          };
+
+          elPaneResizer.addEventListener('pointerup', finishDrag);
+          elPaneResizer.addEventListener('pointercancel', finishDrag);
+
+          elPaneResizer.addEventListener('dblclick', function () {
+            setSidebarWidth(null, true);
+            showToast('已复位分栏宽度');
+          });
+
+          elPaneResizer.addEventListener('keydown', function (ev) {
+            var curW = elListPane ? elListPane.getBoundingClientRect().width : 320;
+            if (ev.key === 'ArrowLeft') {
+              ev.preventDefault();
+              setSidebarWidth(curW - 24, true);
+            } else if (ev.key === 'ArrowRight') {
+              ev.preventDefault();
+              setSidebarWidth(curW + 24, true);
+            } else if (ev.key === 'Home') {
+              ev.preventDefault();
+              setSidebarWidth(null, true);
+            } else if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              setSidebarCollapsed(!app.sidebarCollapsed, true);
+            }
+          });
+        }
+      }
+
       function renderDetailPane() {
         var hasSel = Boolean(app.selectedSessionId);
         elWorkspace.classList.toggle('has-selection', hasSel);
 
         if (!hasSel) {
+          var expandBtnHtml = app.sidebarCollapsed
+            ? '<button type="button" class="btn" data-expand-sidebar>' + icon('panel') + '展开左侧会话列表</button>'
+            : '';
           elDetailPane.innerHTML =
             '<div class="detail-empty">' +
-              renderEmptyHtml('panel', '选择一个会话', '在左侧列表点选会话，查看派发记录、Prompt Cache 命中率与产出文件 Diff。') +
+              renderEmptyHtml(
+                'panel',
+                '选择一个会话',
+                app.sidebarCollapsed
+                  ? '左侧会话列表已收起。点下方或左上角按钮展开，即可切换其他会话。'
+                  : '在左侧列表点选会话，查看派发记录、Prompt Cache 命中率与产出文件 Diff。',
+                expandBtnHtml
+              ) +
             '</div>';
           return;
         }
@@ -3972,6 +4199,11 @@
           return;
         }
 
+        if (target.closest('[data-expand-sidebar]')) {
+          setSidebarCollapsed(false, true);
+          return;
+        }
+
         if (target.closest('[data-close-detail]')) {
           closeDetail();
           return;
@@ -4258,6 +4490,7 @@
       });
 
       // Boot initial state + 3s silent auto-polling
+      initSidebarSplitPane();
       renderPrimaryLists();
       renderDetailPane();
       pollAll(true);
