@@ -2250,35 +2250,86 @@ async function main() {
       return `standalone blocked 403 ERR_HOST_AUTH_REQUIRED; hostAuth enabled -> 200/409 (0 secret echo); OAuth reload barrier=false & close()->cancelOAuthLoginAsync(2000)`;
     });
 
-    await runCheck('8.Dashboard', 'Host Contract & #28: official sidecar_sdk preload (hostEnvToken + Origin:null), no secret echo, & trustedLocal opt-in', async () => {
+    await runCheck('8.Dashboard', 'Host Contract & Gateway Proxy: 401-enforcing Antigravity gateway (/ + /preload.js + /api/state) & trustedLocal opt-in', async () => {
       assert.equal(hostGatedSrv.hostAuthMode, 'enabled');
       assert.equal(hostGatedSrv.standaloneLocked, false);
 
+      // Anonymous GET / must still be rejected with 403 (never leaks hostEnvToken)
       assert.equal((await fetch(`${hostGatedSrv.origin}/`)).status, 403);
       assert.equal((await fetch(`${hostGatedSrv.origin}/?token=wrong`)).status, 403);
 
-      const authed = await fetch(`${hostGatedSrv.origin}/?token=${encodeURIComponent(hostApiSecret)}`);
-      assert.equal(authed.status, 200);
-      const html = await authed.text();
-      assert.ok(!html.includes(hostApiSecret), 'GET / MUST NEVER echo hostEnvToken');
-      assert.ok(html.includes(hostGatedSrv.token));
-
-      // Real Antigravity Desktop host contract: official sidecar_sdk/preload.js sends
-      // X-Sidecar-Token: hostEnvToken (and SafeContentFrame may send Origin: null or sidecar://).
-      const hostSdkRes = await rawHttpRequest({
-        port: hostGatedSrv.port,
-        reqPath: `/api/state?conversationId=${encodeURIComponent(TEST_CONV_ID)}`,
-        headers: {
-          Host: `127.0.0.1:${hostGatedSrv.port}`,
-          Origin: 'null',
-          'X-Sidecar-Token': hostApiSecret,
-        },
+      // Simulate Antigravity Desktop's real reverse-proxy gateway in front of the sidecar:
+      // the gateway enforces ?token=<hostEnvToken> OR X-Sidecar-Token: <hostEnvToken> on EVERY
+      // request (/ , /preload.js , /api/*) and returns HTTP 401 Unauthorized otherwise!
+      const gatewaySrv = http.createServer((req, res) => {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        const qTok = (u.searchParams.get('token') || '').trim();
+        const hTok = String(req.headers['x-sidecar-token'] || '').trim();
+        if (qTok !== hostApiSecret && hTok !== hostApiSecret) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        const upstream = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: hostGatedSrv.port,
+            method: req.method,
+            path: req.url,
+            headers: { ...req.headers, host: `127.0.0.1:${hostGatedSrv.port}` },
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode || 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upstream.on('error', (err) => {
+          res.writeHead(502);
+          res.end(String(err));
+        });
+        req.pipe(upstream);
       });
-      assert.equal(hostSdkRes.status, 200, `Host sidecar_sdk fetch (hostEnvToken + Origin:null) expected 200, got ${hostSdkRes.status}`);
-      assert.equal(hostSdkRes.json?.standaloneLocked, false);
-      assert.ok(Array.isArray(hostSdkRes.json?.currentSessions) && hostSdkRes.json.currentSessions.length >= 1, 'Host-authed /api/state must return active sessions');
+      await new Promise((r) => gatewaySrv.listen(0, '127.0.0.1', r));
+      const gwPort = gatewaySrv.address().port;
+      const gwOrigin = `http://127.0.0.1:${gwPort}`;
 
-      // Wrong token or external origin MUST still be rejected with 403
+      try {
+        const authed = await fetch(`${gwOrigin}/?token=${encodeURIComponent(hostApiSecret)}`);
+        assert.equal(authed.status, 200);
+        const html = await authed.text();
+        // After passing host auth on GET /, boot token & /preload.js query token must carry hostApiSecret
+        // so browser sub-requests pass Antigravity's 401-enforcing reverse-proxy gateway!
+        const bootMatch = html.match(/window\.__SIDECAR_BOOT__=(\{.*?\});/);
+        assert.ok(bootMatch, 'GET / must inject window.__SIDECAR_BOOT__');
+        const bootObj = JSON.parse(bootMatch[1]);
+        assert.equal(bootObj.token, hostApiSecret, 'Authenticated boot.token must match hostEnvToken for gateway proxy');
+        assert.ok(
+          html.includes(`/preload.js?token=${encodeURIComponent(hostApiSecret)}`),
+          'GET / must append hostEnvToken to /preload.js src so gateway proxy does not 401 preload.js',
+        );
+
+        // /preload.js through gateway using the exact rewritten src URL -> 200
+        const preloadRes = await fetch(`${gwOrigin}/preload.js?token=${encodeURIComponent(hostApiSecret)}`);
+        assert.equal(preloadRes.status, 200);
+
+        // /api/state through 401-enforcing gateway using bootObj.token + Origin: null -> 200!
+        const gwApiRes = await rawHttpRequest({
+          port: gwPort,
+          reqPath: `/api/state?conversationId=${encodeURIComponent(TEST_CONV_ID)}`,
+          headers: {
+            Host: `127.0.0.1:${gwPort}`,
+            Origin: 'null',
+            'X-Sidecar-Token': bootObj.token,
+          },
+        });
+        assert.equal(gwApiRes.status, 200, `Gateway /api/state expected 200, got ${gwApiRes.status}`);
+        assert.equal(gwApiRes.json?.standaloneLocked, false);
+        assert.ok(Array.isArray(gwApiRes.json?.currentSessions) && gwApiRes.json.currentSessions.length >= 1, 'Gateway /api/state must return active sessions');
+      } finally {
+        await new Promise((r) => gatewaySrv.close(r));
+      }
+
+      // Direct upstream checks: wrong token or external origin MUST still be rejected with 403
       assert.equal(
         (await rawHttpRequest({
           port: hostGatedSrv.port,
@@ -2295,8 +2346,6 @@ async function main() {
         })).status,
         403,
       );
-
-      // Per-instance generatedSideToken also works
       assert.equal(
         (await fetch(`${hostGatedSrv.origin}/api/state`, { headers: { 'X-Sidecar-Token': hostGatedSrv.token } })).status,
         200,
@@ -2312,7 +2361,7 @@ async function main() {
       } finally {
         await trustedSrv.close();
       }
-      return `hostAuthMode=enabled, sidecar_sdk(hostEnvToken+Origin:null)->200, wrong/evil->403, no echo, trustedLocal OK`;
+      return `401-enforcing gateway (/ + /preload.js + /api/state with Origin:null) -> 200; anon/wrong/evil -> 403; trustedLocal OK`;
     });
 
     let hadOtherSessionsInTestConv = false;

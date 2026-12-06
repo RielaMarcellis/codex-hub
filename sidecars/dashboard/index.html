@@ -1890,7 +1890,10 @@
         }
         var init = Object.assign({}, options || {});
         var headers = new Headers(init.headers || {});
-        var token = typeof boot.token === 'string' ? boot.token.trim() : '';
+        var token =
+          (injectedCfg && typeof injectedCfg.token === 'string' && injectedCfg.token.trim()) ||
+          (urlParams.get('token') || '').trim() ||
+          (typeof boot.token === 'string' ? boot.token.trim() : '');
         if (token && !headers.has('X-Sidecar-Token')) {
           headers.set('X-Sidecar-Token', token);
         }

@@ -55,10 +55,12 @@ const PRELOAD_SHIM_JS = `(function() {
   var search = rawSearch && !rawSearch.startsWith('?') ? ('?' + rawSearch) : rawSearch;
   var params = new URLSearchParams(search);
   var boot = (window.__SIDECAR_BOOT__ && typeof window.__SIDECAR_BOOT__ === 'object') ? window.__SIDECAR_BOOT__ : {};
-  // Prefer per-instance boot token; fallback to host-injected SafeContentFrame token when present
+  // Prefer host gateway token (SafeContentFrame config / URL query) or authenticated __SIDECAR_BOOT__ token
+  // so Antigravity's local reverse-proxy gateway validates X-Sidecar-Token without returning HTTP 401.
   var apiToken =
-    (typeof boot.token === 'string' && boot.token.trim()) ||
-    (injectedCfg && typeof injectedCfg.token === 'string' ? injectedCfg.token.trim() : '');
+    (injectedCfg && typeof injectedCfg.token === 'string' && injectedCfg.token.trim()) ||
+    (params.get('token') || '').trim() ||
+    (typeof boot.token === 'string' ? boot.token.trim() : '');
   var conversationId =
     (injectedCfg && typeof injectedCfg.conversationId === 'string' && injectedCfg.conversationId.trim()) ||
     (typeof boot.conversationId === 'string' && boot.conversationId.trim()) ||
@@ -295,17 +297,26 @@ function isAllowedOriginHeader(originHeader) {
   }
 }
 
-function injectBootIntoHtml(rawHtml, token, conversationId = '') {
+function injectBootIntoHtml(rawHtml, token, conversationId = '', { preloadToken = token } = {}) {
   const bootPayload = JSON.stringify({ token, conversationId }).replace(/</g, '\\u003c');
   const bootScript = `<script>window.__SIDECAR_BOOT__=${bootPayload};</script>`;
   const preloadTagRe = /<script\b[^>]*\bsrc=(["'])\/preload\.js\1[^>]*>/i;
+  let html;
   if (preloadTagRe.test(rawHtml)) {
-    return rawHtml.replace(preloadTagRe, (match) => `${bootScript}\n  ${match}`);
+    html = rawHtml.replace(preloadTagRe, (match) => `${bootScript}\n  ${match}`);
+  } else if (rawHtml.includes('</head>')) {
+    html = rawHtml.replace('</head>', `${bootScript}\n</head>`);
+  } else {
+    html = `${bootScript}\n${rawHtml}`;
   }
-  if (rawHtml.includes('</head>')) {
-    return rawHtml.replace('</head>', `${bootScript}\n</head>`);
+  const effectivePreloadToken = typeof preloadToken === 'string' ? preloadToken.trim() : '';
+  if (effectivePreloadToken) {
+    html = html.replace(
+      /src=(["'])\/preload\.js\1/g,
+      `src=$1/preload.js?token=${encodeURIComponent(effectivePreloadToken)}$1`,
+    );
   }
-  return `${bootScript}\n${rawHtml}`;
+  return html;
 }
 
 function sendJson(res, status, payload) {
@@ -726,8 +737,14 @@ export async function createDashboardServer(options = {}) {
         ? readFileSync(indexHtmlPath, 'utf8')
         : '<!doctype html><html lang="zh-CN"><body><p>Codex Hub Dashboard UI (index.html) not found.</p></body></html>';
       const convId = urlObj.searchParams.get('conversationId') || '';
-      // Hand out ONLY the per-instance generatedSideToken (never raw hostEnvToken, never in URLs)
-      const htmlBuf = Buffer.from(injectBootIntoHtml(rawHtml, generatedSideToken, convId), 'utf8');
+      // Antigravity's local reverse-proxy gateway authenticates /preload.js and /api/* strictly
+      // against hostEnvToken (returning HTTP 401 if a server-only token is sent).
+      // verifyIndexPageAccess() already verified the caller holds hostEnvToken before reaching here.
+      const bootToken = hostEnvToken || generatedSideToken;
+      const htmlBuf = Buffer.from(
+        injectBootIntoHtml(rawHtml, bootToken, convId, { preloadToken: hostEnvToken }),
+        'utf8',
+      );
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
