@@ -21,6 +21,8 @@ import {
   configureCodexApiKey,
   isOAuthLoginRunning,
   cancelOAuthLoginAsync,
+  listDashboardJobs,
+  cancelCodexJob,
 } from '../../scripts/lib-codex-native.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -504,10 +506,63 @@ function resolveErrorStatus(result, fallback = 400) {
   if (result && Number.isInteger(result.status) && result.status >= 400 && result.status < 600) {
     return result.status;
   }
+  const code = typeof result?.errorCode === 'string' ? result.errorCode : '';
+  if (code === 'ERR_JOB_NOT_FOUND') return 404;
+  if (
+    code === 'ERR_JOB_ALREADY_TERMINAL' ||
+    code === 'ERR_PID_START_TIME_MISMATCH' ||
+    code === 'ERR_SESSION_HAS_ACTIVE_JOB'
+  ) {
+    return 409;
+  }
   const msg = String(result?.error || '');
   if (/traversal|outside|forbidden|escape|denied|unauthorized|not\s+in\s+filesTouched/i.test(msg)) return 403;
   if (/not\s*found|missing\s*session/i.test(msg)) return 404;
   return fallback;
+}
+
+function normalizeDashboardJobSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const jobId = typeof raw.jobId === 'string' ? raw.jobId.trim() : '';
+  if (!jobId) return null;
+  const agyConversationId =
+    typeof raw.agyConversationId === 'string' && raw.agyConversationId.trim()
+      ? raw.agyConversationId.trim()
+      : typeof raw.agyRootConversationId === 'string' && raw.agyRootConversationId.trim()
+        ? raw.agyRootConversationId.trim()
+        : 'unbound';
+  const agyRootConversationId =
+    typeof raw.agyRootConversationId === 'string' && raw.agyRootConversationId.trim()
+      ? raw.agyRootConversationId.trim()
+      : agyConversationId;
+  const sandbox = typeof raw.sandbox === 'string' && raw.sandbox.trim() ? raw.sandbox.trim() : 'workspace-write';
+  return {
+    jobId,
+    sessionId: typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : jobId,
+    status: typeof raw.status === 'string' && raw.status.trim() ? raw.status.trim() : 'unknown',
+    mode: typeof raw.mode === 'string' && raw.mode.trim() ? raw.mode.trim() : 'run',
+    cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+    worktreeRoot: typeof raw.worktreeRoot === 'string' && raw.worktreeRoot.trim() ? raw.worktreeRoot.trim() : null,
+    worktree: Boolean(raw.worktree),
+    sandbox,
+    isWriter: raw.isWriter !== false && sandbox !== 'read-only',
+    startedAt: raw.startedAt || null,
+    updatedAt: raw.updatedAt || null,
+    completedAt: raw.completedAt || null,
+    elapsedMs:
+      typeof raw.elapsedMs === 'number' && Number.isFinite(raw.elapsedMs)
+        ? Math.max(0, Math.round(raw.elapsedMs))
+        : 0,
+    lastEvent: typeof raw.lastEvent === 'string' && raw.lastEvent.trim() ? raw.lastEvent.trim() : null,
+    agyConversationId,
+    agyRootConversationId,
+    agyConversationTitle: typeof raw.agyConversationTitle === 'string' ? raw.agyConversationTitle : '',
+    agyCallerKind: typeof raw.agyCallerKind === 'string' ? raw.agyCallerKind : 'unbound',
+    agyCallerRole: typeof raw.agyCallerRole === 'string' ? raw.agyCallerRole : '',
+    error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim() : null,
+    errorCode: typeof raw.errorCode === 'string' && raw.errorCode.trim() ? raw.errorCode.trim() : null,
+  };
 }
 
 export async function createDashboardServer(options = {}) {
@@ -547,7 +602,19 @@ export async function createDashboardServer(options = {}) {
       options.cancelOAuthLoginAsync ||
       cancelOAuthLoginAsync ||
       (async () => ({ ok: true })),
+    listDashboardJobs:
+      apiOverrides.listDashboardJobs ||
+      options.listDashboardJobs ||
+      listDashboardJobs ||
+      (() => []),
+    cancelCodexJob:
+      apiOverrides.cancelCodexJob ||
+      options.cancelCodexJob ||
+      cancelCodexJob,
   };
+  const hasCustomListJobs = Boolean(
+    apiOverrides.listDashboardJobs || options.listDashboardJobs,
+  );
 
   // Per-instance 256-bit ephemeral API token (handed out in __SIDECAR_BOOT__ after host auth)
   const generatedSideToken = options.sideToken || randomBytes(32).toString('hex');
@@ -579,11 +646,32 @@ export async function createDashboardServer(options = {}) {
     const locked = !canAccessSessions();
     return {
       ...state,
+      jobs: locked ? [] : Array.isArray(state.jobs) ? state.jobs : [],
       hostAuthMode,
       standaloneLocked: locked,
       canAccessSessions: !locked,
       canMutateCredentials: canMutateCredentials(),
     };
+  }
+
+  async function buildAuthedState(conversationId) {
+    const rawState = await api.getActiveDashboardState(conversationId);
+    let rawJobs = [];
+    if (!hasCustomListJobs && Array.isArray(rawState?.jobs)) {
+      rawJobs = rawState.jobs;
+    } else {
+      try {
+        const listed = await api.listDashboardJobs();
+        rawJobs = Array.isArray(listed) ? listed : [];
+      } catch {
+        rawJobs = Array.isArray(rawState?.jobs) ? rawState.jobs : [];
+      }
+    }
+    const jobs = rawJobs.map(normalizeDashboardJobSummary).filter(Boolean);
+    return attachDashboardMeta({
+      ...(rawState && typeof rawState === 'object' ? rawState : {}),
+      jobs,
+    });
   }
 
   async function buildDiagnosticOnlyState() {
@@ -597,6 +685,7 @@ export async function createDashboardServer(options = {}) {
       setupStatus,
       currentSessions: [],
       agyGroups: [],
+      jobs: [],
       stats: {
         totalAlive: 0,
         runningCount: 0,
@@ -775,7 +864,7 @@ export async function createDashboardServer(options = {}) {
         return;
       }
       const conversationId = (urlObj.searchParams.get('conversationId') || '').trim();
-      const state = attachDashboardMeta(await api.getActiveDashboardState(conversationId));
+      const state = await buildAuthedState(conversationId);
       sendJson(res, 200, state);
       return;
     }
@@ -884,7 +973,7 @@ export async function createDashboardServer(options = {}) {
             sendJson(res, resolveErrorStatus(result, 400), { ok: false, ...result });
             return;
           }
-          const state = attachDashboardMeta(await api.getActiveDashboardState(conversationId));
+          const state = await buildAuthedState(conversationId);
           sendJson(res, 200, { ok: true, action: 'archive', sessionId, result, state });
           return;
         }
@@ -909,8 +998,62 @@ export async function createDashboardServer(options = {}) {
             sendJson(res, resolveErrorStatus(result, 400), { ok: false, ...result });
             return;
           }
-          const state = attachDashboardMeta(await api.getActiveDashboardState(conversationId));
+          const state = await buildAuthedState(conversationId);
           sendJson(res, 200, { ok: true, action: 'delete', sessionId, result, state });
+          return;
+        }
+
+        if (action === 'cancel-job') {
+          if (!canAccessSessions()) {
+            sendJson(res, 403, {
+              ok: false,
+              action: 'cancel-job',
+              errorCode: 'ERR_HOST_AUTH_REQUIRED',
+              error:
+                'Standalone mode disables job mutations; launch Codex Hub via Antigravity Desktop or pass --trusted-local.',
+            });
+            return;
+          }
+          const jobId = typeof body.jobId === 'string' ? body.jobId.trim() : '';
+          if (!jobId) {
+            sendJson(res, 400, {
+              ok: false,
+              action: 'cancel-job',
+              errorCode: 'ERR_MISSING_JOB_ID',
+              error: 'ERR_MISSING_JOB_ID: jobId is required',
+            });
+            return;
+          }
+          let result;
+          try {
+            result = await api.cancelCodexJob(jobId);
+          } catch (err) {
+            const errStatus =
+              Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+                ? err.statusCode
+                : 400;
+            sendJson(res, errStatus, {
+              ok: false,
+              action: 'cancel-job',
+              jobId,
+              errorCode: err?.errorCode || 'ERR_INVALID_JOB_ID',
+              error: err?.message || String(err),
+            });
+            return;
+          }
+          const state = await buildAuthedState(conversationId);
+          if (!result || result.ok === false) {
+            sendJson(res, resolveErrorStatus(result, 400), {
+              ok: false,
+              action: 'cancel-job',
+              jobId,
+              ...(result && typeof result === 'object' ? result : {}),
+              error: result?.error || 'Failed to cancel Codex job',
+              state,
+            });
+            return;
+          }
+          sendJson(res, 200, { ok: true, action: 'cancel-job', jobId, result, state });
           return;
         }
 
@@ -972,7 +1115,7 @@ export async function createDashboardServer(options = {}) {
         if (action === 'check-env') {
           const setupStatus = await api.inspectCodexEnvironment({ force: true });
           const state = canAccessSessions()
-            ? attachDashboardMeta(await api.getActiveDashboardState(conversationId))
+            ? await buildAuthedState(conversationId)
             : await buildDiagnosticOnlyState();
           sendJson(res, 200, { ok: true, action: 'check-env', setupStatus, state });
           return;
@@ -1043,7 +1186,7 @@ export async function createDashboardServer(options = {}) {
             return;
           }
           const state = canAccessSessions()
-            ? attachDashboardMeta(await api.getActiveDashboardState(conversationId))
+            ? await buildAuthedState(conversationId)
             : await buildDiagnosticOnlyState();
           sendJson(res, 200, {
             ok: true,

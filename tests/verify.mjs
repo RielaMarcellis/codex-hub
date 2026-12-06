@@ -45,14 +45,169 @@ function createOfflineMockCodexCli(baseDir) {
   const codexJs = path.join(binRoot, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
   fs.mkdirSync(path.dirname(codexJs), { recursive: true });
   const mockScript = `#!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+function readStdin() {
+  return new Promise((resolve) => {
+    let buf = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { buf += c; });
+    process.stdin.on('end', () => resolve(buf));
+    process.stdin.on('error', () => resolve(buf));
+  });
+}
+function upsertMockThread(home, { sessionId, cwd, sandbox, title }) {
+  if (!home || !fs.existsSync(path.join(home, 'state_5.sqlite'))) return;
+  return import('node:sqlite').then(({ DatabaseSync }) => {
+    const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+    try {
+      const nowMs = Date.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const existing = db.prepare('SELECT id FROM threads WHERE id = ?').get(sessionId);
+      if (existing) {
+        db.prepare('UPDATE threads SET updated_at = ?, updated_at_ms = ?, cwd = COALESCE(?, cwd) WHERE id = ?')
+          .run(nowSec, nowMs, cwd || null, sessionId);
+      } else {
+        db.prepare(
+          'INSERT INTO threads (id, created_at, created_at_ms, updated_at, updated_at_ms, title, cwd, sandbox_policy, tokens_used, archived, model, reasoning_effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)',
+        ).run(
+          sessionId,
+          nowSec,
+          nowMs,
+          nowSec,
+          nowMs,
+          title || 'mock-exec-session',
+          cwd || process.cwd(),
+          sandbox || 'workspace-write',
+          120,
+          'gpt-mock',
+          'medium',
+        );
+      }
+    } finally {
+      db.close();
+    }
+  });
+}
+async function handleExec(args, home) {
+  const isResume = args[1] === 'resume';
+  let targetCwd = process.cwd();
+  let sandbox = 'workspace-write';
+  let outFile = null;
+  let hasWorktree = false;
+  let resumeSid = null;
+  for (let i = isResume ? 2 : 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-C' && i + 1 < args.length) { targetCwd = args[++i]; continue; }
+    if (a === '-s' && i + 1 < args.length) { sandbox = args[++i]; continue; }
+    if (a === '-o' && i + 1 < args.length) { outFile = args[++i]; continue; }
+    if ((a === '-m' || a === '-c') && i + 1 < args.length) { i++; continue; }
+    if (a === '--worktree') { hasWorktree = true; continue; }
+    if (a === '--json' || a === '--skip-git-repo-check' || a === '-') continue;
+    if (isResume && !resumeSid && !a.startsWith('-')) { resumeSid = a; }
+  }
+  const prompt = await readStdin();
+  let spec = {};
+  const m = prompt.match(/MOCK_SPEC:(\\{[\\s\\S]*\\})/);
+  if (m) {
+    try { spec = JSON.parse(m[1]); } catch { spec = {}; }
+  }
+  const sessionId = spec.sessionId || resumeSid || crypto.randomUUID();
+  const effectiveCwd = spec.worktreeCwd || targetCwd;
+  if (spec.preThreadDelayMs > 0) {
+    await sleep(spec.preThreadDelayMs);
+  }
+  if (!spec.noJsonl) {
+    const startedEv = { type: 'thread.started', thread_id: sessionId };
+    if (hasWorktree && spec.worktreeCwd) startedEv.cwd = spec.worktreeCwd;
+    console.log(JSON.stringify(startedEv));
+    if (spec.emitCommandEvent !== false) {
+      console.log(JSON.stringify({
+        type: 'item.completed',
+        item: { id: 'cmd_mock_1', type: 'command_execution', command: spec.commandLabel || 'mock-exec' },
+      }));
+    }
+  }
+  if (!spec.skipDb) {
+    await upsertMockThread(home, { sessionId, cwd: effectiveCwd, sandbox, title: spec.title });
+  }
+  if (spec.readyFile) {
+    fs.mkdirSync(path.dirname(spec.readyFile), { recursive: true });
+    fs.writeFileSync(spec.readyFile, JSON.stringify({ pid: process.pid, sessionId, cwd: effectiveCwd }), 'utf8');
+  }
+  if (spec.waitForFile) {
+    const deadline = Date.now() + (Number(spec.maxWaitMs) || 30000);
+    while (!fs.existsSync(spec.waitForFile) && Date.now() < deadline) {
+      await sleep(25);
+    }
+  }
+  if (spec.delayMs > 0) {
+    await sleep(spec.delayMs);
+  }
+  const eventChanges = [];
+  if (Array.isArray(spec.eventWrites)) {
+    for (const w of spec.eventWrites) {
+      const abs = path.resolve(effectiveCwd, w.path);
+      if (w.kind === 'delete') {
+        fs.rmSync(abs, { force: true });
+      } else {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, w.content ?? '', 'utf8');
+      }
+      eventChanges.push({ path: w.path, kind: w.kind || 'add' });
+    }
+  }
+  if (Array.isArray(spec.shellWrites)) {
+    for (const w of spec.shellWrites) {
+      const abs = path.resolve(effectiveCwd, w.path);
+      if (w.kind === 'delete') {
+        fs.rmSync(abs, { force: true });
+      } else {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, w.content ?? '', 'utf8');
+      }
+    }
+  }
+  if (eventChanges.length > 0 && !spec.suppressFileChangeEvent && !spec.noJsonl) {
+    console.log(JSON.stringify({
+      type: 'item.completed',
+      item: { id: 'fc_mock_1', type: 'file_change', changes: eventChanges },
+    }));
+  }
+  const finalMessage = typeof spec.finalMessage === 'string' ? spec.finalMessage : ('MOCK_DONE:' + sessionId);
+  if (outFile) {
+    fs.writeFileSync(outFile, finalMessage, 'utf8');
+  }
+  if (!spec.noJsonl) {
+    console.log(JSON.stringify({
+      type: 'item.completed',
+      item: { id: 'msg_mock_1', type: 'agent_message', text: finalMessage },
+    }));
+    console.log(JSON.stringify({
+      type: 'turn.completed',
+      usage: spec.usage || { input_tokens: 120, cached_input_tokens: 60, output_tokens: 25 },
+    }));
+  }
+  if (spec.doneFile) {
+    fs.mkdirSync(path.dirname(spec.doneFile), { recursive: true });
+    fs.writeFileSync(spec.doneFile, 'done', 'utf8');
+  }
+  process.exit(typeof spec.exitCode === 'number' ? spec.exitCode : 0);
+}
 async function main() {
 const args = process.argv.slice(2);
 const home = process.env.CODEX_HOME || '';
 if (args[0] === '--version') {
   console.log('codex-cli 0.173.0-offline-mock');
   process.exit(0);
+}
+if (args[0] === 'exec') {
+  await handleExec(args, home);
+  return;
 }
 if (args[0] === 'login' && args[1] === 'status') {
   if (home && fs.existsSync(path.join(home, 'auth.json'))) {
@@ -371,9 +526,30 @@ function acquireExclusiveWindowsFileLock(filePath) {
   });
 }
 
+async function waitForCondition(predicate, timeoutMs = 10000, intervalMs = 30) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return await predicate();
+}
+
+function isProcessAlivePid(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 class McpStdioClient {
-  constructor(scriptPath) {
+  constructor(scriptPath, options = {}) {
     this.scriptPath = scriptPath;
+    this.env = options.env || process.env;
     this.child = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -388,7 +564,7 @@ class McpStdioClient {
   start() {
     this.child = spawn(process.execPath, [this.scriptPath], {
       cwd: REPO_ROOT,
-      env: process.env,
+      env: this.env,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -472,12 +648,12 @@ class McpStdioClient {
     this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  request(method, params, timeoutMs = 300000) {
+  requestWithId(method, params, timeoutMs = 300000) {
     const id = this.nextId++;
     const payload = { jsonrpc: '2.0', id, method };
     if (params !== undefined) payload.params = params;
 
-    return new Promise((resolve, reject) => {
+    const promise = new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`MCP request "${method}" (id=${id}) timed out after ${timeoutMs}ms`));
@@ -485,15 +661,29 @@ class McpStdioClient {
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(`${JSON.stringify(payload)}\n`);
     });
+    return { id, promise };
+  }
+
+  request(method, params, timeoutMs = 300000) {
+    return this.requestWithId(method, params, timeoutMs).promise;
+  }
+
+  callToolWithId(name, args = {}, timeoutMs = 300000) {
+    const { id, promise } = this.requestWithId('tools/call', { name, arguments: args }, timeoutMs);
+    return {
+      id,
+      promise: promise.then((res) => {
+        const parsed =
+          res?.structuredContent !== undefined
+            ? res.structuredContent
+            : JSON.parse(res?.content?.[0]?.text || '{}');
+        return { raw: res, data: parsed };
+      }),
+    };
   }
 
   async callTool(name, args = {}, timeoutMs = 300000) {
-    const res = await this.request('tools/call', { name, arguments: args }, timeoutMs);
-    const parsed =
-      res?.structuredContent !== undefined
-        ? res.structuredContent
-        : JSON.parse(res?.content?.[0]?.text || '{}');
-    return { raw: res, data: parsed };
+    return this.callToolWithId(name, args, timeoutMs).promise;
   }
 
   async stop() {
@@ -589,6 +779,9 @@ async function main() {
       assert.ok(!agentsMd.trimStart().startsWith('---'), 'rules/AGENTS.md must NOT have YAML frontmatter');
       assert.ok(agentsMd.includes('sandbox: "read-only"'), 'rules/AGENTS.md missing explicit read-only sandbox rule');
       assert.ok(agentsMd.includes('agyConversationId') && agentsMd.includes('codex_resume') && agentsMd.includes('codex_archive'));
+      for (const asyncRuleToken of ['委派时机', 'waitSeconds', 'codex_wait', 'codex_cancel', 'ERR_SLOTS_FULL', 'ERR_WORKTREE_BUSY']) {
+        assert.ok(agentsMd.includes(asyncRuleToken), `rules/AGENTS.md missing async orchestration token: ${asyncRuleToken}`);
+      }
 
       const skillMd = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'codex-hub', 'SKILL.md'), 'utf8');
       const skillLines = skillMd.trimEnd().split(/\r?\n/);
@@ -600,10 +793,18 @@ async function main() {
       for (const reqToken of [
         'codex_run',
         'codex_resume',
+        'codex_wait',
+        'codex_cancel',
         'codex_list',
         'codex_archive',
         'codex_delete',
         'codex_doctor',
+        'waitSeconds',
+        'ERR_SLOTS_FULL',
+        'ERR_WORKTREE_BUSY',
+        'ERR_SESSION_BUSY',
+        'ERR_SESSION_HAS_ACTIVE_JOB',
+        'unattributedChanges',
         'CODEX_CLI_MISSING',
         'CODEX_AUTH_REQUIRED',
         'state_<N>.sqlite',
@@ -628,10 +829,14 @@ async function main() {
       assert.ok(readme.includes('X-Sidecar-Token') && readme.includes('.codex-hub-manifest.json'));
       assert.ok(readme.includes('22.13') && readme.includes('v24') && readme.includes('MIT License'));
       assert.ok(
+        readme.includes('codex_wait') && readme.includes('codex_cancel') && readme.includes('unattributedChanges'),
+        'README.md missing 8-tool async orchestration documentation',
+      );
+      assert.ok(
         !/[A-Z]:\\Users\\[^\\\s`"']+|\/Users\/[^/\s`"']+\/|\b[A-Z]:\\Project\\/i.test(readme),
         'README.md must not contain hardcoded personal user or drive paths',
       );
-      return `name=${pluginJson.name}, v${pluginJson.version}, LICENSE+gitignore, pure SKILL.md (${skillLines.length} lines, 0 UI prose) & clean README verified`;
+      return `name=${pluginJson.name}, v${pluginJson.version}, LICENSE+gitignore, pure SKILL.md (${skillLines.length} lines, 8 tools, 0 UI prose) & clean README verified`;
     });
 
     await runCheck('1.Static', 'mcp_config.json strict JSON & timeoutSeconds > 1200 (P1-11)', () => {
@@ -678,10 +883,13 @@ async function main() {
           html.includes("ev.data.type === 'theme-change'") &&
           html.includes('pane-resizer') &&
           html.includes('btn-toggle-sidebar') &&
-          html.includes('function renderMarkdown'),
-        'index.html missing SafeContentFrame config, fail-loud error banner, theme-change sync, resizable/collapsible split pane, or GFM Markdown renderer',
+          html.includes('function renderMarkdown') &&
+          html.includes('cancel-job') &&
+          html.includes('unattributedChanges') &&
+          html.includes('orphaned'),
+        'index.html missing SafeContentFrame config, fail-loud error banner, theme-change sync, resizable/collapsible split pane, GFM Markdown renderer, or async jobs/unattributedChanges UI markers',
       );
-      return `entrypoint=${view.entrypoint}, zero-CDN + onboarding + fail-loud host contract + GFM Markdown + resizable/collapsible sidebar verified`;
+      return `entrypoint=${view.entrypoint}, zero-CDN + onboarding + fail-loud host contract + GFM Markdown + async jobs & unattributedChanges UI verified`;
     });
 
     await runCheck('1.Static', 'Export contract match between lib-codex-native.mjs and sidecars/dashboard/main.mjs', () => {
@@ -689,7 +897,41 @@ async function main() {
         'DATA_DIR',
         'BINDINGS_DIR',
         'TOMBSTONES_DIR',
+        'JOBS_DIR',
+        'ADMISSION_LOCK_PATH',
+        'MAX_CONCURRENT_JOBS',
+        'MIN_WAIT_SECONDS',
+        'MAX_WAIT_SECONDS',
+        'DEFAULT_WAIT_SECONDS',
+        'JOB_TERMINAL_RETENTION_MS',
+        'ACTIVE_JOB_STATUSES',
+        'TERMINAL_JOB_STATUSES',
+        'JOB_ID_RE',
+        'ALLOWED_WAIT_MODES',
         'CODEX_HOME',
+        'atomicRenameWithRetry',
+        'writeJsonAtomic',
+        'getProcessStartTime',
+        'getProcessStartTimeAsync',
+        'getProcessStartTimes',
+        'getCurrentProcessStartTime',
+        'killProcessTreeByPid',
+        'resolvePhysicalWorktreeRoot',
+        'attributeTurnFileChanges',
+        'isValidJobId',
+        'isJobActive',
+        'isJobTerminal',
+        'loadJob',
+        'loadAllJobs',
+        'saveJobAtomic',
+        'reconcileActiveJobs',
+        'cleanupExpiredTerminalJobs',
+        'listActiveJobs',
+        'listDashboardJobs',
+        'waitCodexJobs',
+        'cancelCodexJob',
+        'validateWaitParams',
+        'validateCancelParams',
         'resolveCodexCliBinary',
         'inspectCodexEnvironment',
         'startCodexOAuthLogin',
@@ -735,13 +977,15 @@ async function main() {
         .split(',')
         .map((s) => s.trim().split(/\s+as\s+/)[0].trim())
         .filter(Boolean);
-      assert.ok(importedNames.length >= 5, 'Expected >= 5 imports from lib-codex-native.mjs');
+      assert.ok(importedNames.length >= 12, `Expected >= 12 imports from lib-codex-native.mjs, got ${importedNames.length}`);
+      assert.ok(importedNames.includes('listDashboardJobs'), 'dashboard main.mjs must import listDashboardJobs');
+      assert.ok(importedNames.includes('cancelCodexJob'), 'dashboard main.mjs must import cancelCodexJob');
       for (const name of importedNames) {
         assert.equal(typeof lib[name], 'function', `Imported "${name}" is not a function export on lib-codex-native.mjs`);
       }
       assert.equal(typeof dashMod.createDashboardServer, 'function', 'createDashboardServer export missing');
       assert.equal(typeof dashMod.verifyManifestBundleReady, 'function', 'verifyManifestBundleReady export missing');
-      return `${requiredLibExports.length} core exports verified; ${importedNames.length} dashboard imports + verifyManifestBundleReady matched`;
+      return `${requiredLibExports.length} core exports verified; ${importedNames.length} dashboard imports (incl. listDashboardJobs, cancelCodexJob) + verifyManifestBundleReady matched`;
     });
 
     // =========================================================================
@@ -1733,12 +1977,17 @@ async function main() {
       assert.equal(initRes.protocolVersion, '2025-03-26');
       mcpFraming.notify('notifications/initialized', {});
 
-      // Invalid sandbox enum, string "false" worktree, unknown key, out-of-range timeoutMs
+      // Invalid sandbox enum, string "false" worktree, unknown key, out-of-range timeoutMs, invalid async params
       for (const [tool, badArgs, label] of [
         ['codex_run', { cwd: REPO_ROOT, prompt: 'test', sandbox: 'root-all' }, 'invalid sandbox enum'],
         ['codex_run', { cwd: REPO_ROOT, prompt: 'test', worktree: 'false' }, 'string "false" worktree'],
         ['codex_list', { unexpectedFlag: true }, 'unknown param'],
         ['codex_run', { cwd: REPO_ROOT, prompt: 'test', timeoutMs: 99999999 }, 'out-of-range timeoutMs'],
+        ['codex_run', { cwd: REPO_ROOT, prompt: 'test', waitSeconds: 121 }, 'out-of-range waitSeconds'],
+        ['codex_run', { cwd: REPO_ROOT, prompt: 'test', waitSeconds: '0' }, 'non-integer string waitSeconds'],
+        ['codex_wait', { jobIds: [] }, 'empty jobIds array'],
+        ['codex_wait', { jobIds: ['job_abc'], mode: 'invalid' }, 'invalid codex_wait mode'],
+        ['codex_cancel', { jobId: '../escape' }, 'invalid codex_cancel jobId'],
       ]) {
         const res = await mcpFraming.callTool(tool, badArgs);
         assert.equal(res.raw.isError, true, `Expected isError=true for ${label}`);
@@ -1805,7 +2054,7 @@ async function main() {
       assert.ok(mcpFraming.nullIdErrors.length > prevNullErrs2);
       assert.equal(mcpFraming.stdoutPollution.length, 0);
 
-      return `negotiated=${initRes.protocolVersion}, 4 invalid payloads rejected, dup-id -> -32600 + original OK, malformed + 17MiB recovered`;
+      return `negotiated=${initRes.protocolVersion}, 9 invalid payloads rejected, dup-id -> -32600 + original OK, malformed + 17MiB recovered`;
     });
 
     await mcpFraming.stop();
@@ -1820,7 +2069,7 @@ async function main() {
     mcp = new McpStdioClient(path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs'));
     mcp.start();
 
-    await runCheck('7.MCP-E2E', 'stdio initialize -> notifications/initialized -> tools/list (6 tools, zero stdout pollution)', async () => {
+    await runCheck('7.MCP-E2E', 'stdio initialize -> notifications/initialized -> tools/list (8 tools, annotations, zero stdout pollution)', async () => {
       const initRes = await mcp.request('initialize', {
         protocolVersion: '2025-03-26',
         capabilities: {},
@@ -1836,14 +2085,16 @@ async function main() {
       const names = tools.map((t) => t.name).sort();
       assert.deepEqual(names, [
         'codex_archive',
+        'codex_cancel',
         'codex_delete',
         'codex_doctor',
         'codex_list',
         'codex_resume',
         'codex_run',
+        'codex_wait',
       ]);
 
-      // Phase 2: Verify MCP Tool Annotations on all 6 tools
+      // Verify MCP Tool Annotations on all 8 tools
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (const toolName of names) {
         const ann = byName.get(toolName)?.annotations;
@@ -1856,6 +2107,14 @@ async function main() {
       assert.equal(byName.get('codex_list').annotations.destructiveHint, false);
       assert.equal(byName.get('codex_doctor').annotations.readOnlyHint, true);
       assert.equal(byName.get('codex_doctor').annotations.destructiveHint, false);
+      assert.equal(byName.get('codex_wait').annotations.readOnlyHint, true);
+      assert.equal(byName.get('codex_wait').annotations.destructiveHint, false);
+      assert.equal(byName.get('codex_wait').annotations.idempotentHint, true);
+      assert.equal(byName.get('codex_wait').annotations.openWorldHint, false);
+      assert.equal(byName.get('codex_cancel').annotations.readOnlyHint, false);
+      assert.equal(byName.get('codex_cancel').annotations.destructiveHint, true);
+      assert.equal(byName.get('codex_cancel').annotations.idempotentHint, true);
+      assert.equal(byName.get('codex_cancel').annotations.openWorldHint, false);
       assert.equal(byName.get('codex_delete').annotations.destructiveHint, true);
       assert.equal(byName.get('codex_run').annotations.destructiveHint, true);
       assert.equal(byName.get('codex_run').annotations.openWorldHint, true);
@@ -1863,11 +2122,17 @@ async function main() {
       assert.equal(byName.get('codex_resume').annotations.openWorldHint, true);
       assert.equal(byName.get('codex_archive').annotations.idempotentHint, true);
 
+      // Verify camelCase schema additions
+      assert.equal(byName.get('codex_run').inputSchema?.properties?.waitSeconds?.type, 'integer');
+      assert.equal(byName.get('codex_resume').inputSchema?.properties?.waitSeconds?.type, 'integer');
+      assert.deepEqual(byName.get('codex_wait').inputSchema?.required, ['jobIds']);
+      assert.deepEqual(byName.get('codex_cancel').inputSchema?.required, ['jobId']);
+
       const docCall = await mcp.callTool('codex_doctor', {});
       assert.equal(docCall.data?.ok, true);
       assert.equal(docCall.data?.setupStatus?.ready, true);
       assert.equal(mcp.stdoutPollution.length, 0);
-      return `6 tools + Turn-4 conservative annotations verified (run/resume destructiveHint=true, doctor/list readOnlyHint=true), 0 stdout pollution`;
+      return `8 tools + annotations verified (wait readOnly+idempotent, cancel destructive+idempotent, run/resume waitSeconds), 0 stdout pollution`;
     });
 
     if (ENABLE_LIVE) {
@@ -2057,8 +2322,9 @@ async function main() {
       assert.equal(proxiedApi.json?.canAccessSessions, false);
       assert.deepEqual(proxiedApi.json?.currentSessions, [], 'Standalone /api/state MUST NOT expose sessions');
       assert.deepEqual(proxiedApi.json?.agyGroups, [], 'Standalone /api/state MUST NOT expose agyGroups');
+      assert.deepEqual(proxiedApi.json?.jobs, [], 'Standalone /api/state MUST NOT expose jobs');
 
-      // P1-2: Even WITH instance token, unauthenticated standalone MUST reject session detail, file-diff, archive, delete, reveal-file with 403 ERR_HOST_AUTH_REQUIRED!
+      // P1-2: Even WITH instance token, unauthenticated standalone MUST reject session detail, file-diff, archive, delete, cancel-job, reveal-file with 403 ERR_HOST_AUTH_REQUIRED!
       const stSess = await fetch(`${baseUrl}/api/session?id=${encodeURIComponent(createdSessionId)}`, { headers: authHeaders });
       assert.equal(stSess.status, 403);
       assert.equal((await stSess.json()).errorCode, 'ERR_HOST_AUTH_REQUIRED');
@@ -2070,6 +2336,7 @@ async function main() {
       for (const blockedAction of [
         { action: 'archive', sessionId: createdSessionId },
         { action: 'delete', sessionId: createdSessionId },
+        { action: 'cancel-job', jobId: 'job_standalone_blocked_1' },
         { action: 'reveal-file', sessionId: createdSessionId, path: 'calc.js' },
       ]) {
         const actRes = await fetch(`${baseUrl}/api/action`, {
@@ -2662,6 +2929,1570 @@ async function main() {
       metrics.syncCopiedFiles = syncData.copiedFiles;
       return `${syncData.copiedFiles} files + SHA-256 manifest synced to ${SYNC_DEST_DIR}, verifyManifestBundleReady=OK`;
     });
+
+    // =========================================================================
+    // 10. Async Orchestration v0.2 Offline Regression Suite (§10)
+    //     100% offline & isolated (0 Codex tokens, never mutates real ~/.codex)
+    // =========================================================================
+    const asyncRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hub-async-v02-'));
+    tempDirsToClean.push(asyncRoot);
+    const asyncMockBin = MOCK_CODEX_SHIM || createOfflineMockCodexCli(asyncRoot);
+    const mcpScriptPath = path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs');
+    const asyncSpawnedClients = [];
+    const asyncSpawnedProcs = [];
+
+    function canonicalPath(p) {
+      try {
+        return typeof fs.realpathSync.native === 'function'
+          ? fs.realpathSync.native(p)
+          : fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    }
+
+    function makeMockPrompt(spec) {
+      return `MOCK_SPEC:${JSON.stringify(spec)}`;
+    }
+
+    function createIsolatedAsyncSandbox(label) {
+      const root = path.join(asyncRoot, `${label}-${crypto.randomBytes(3).toString('hex')}`);
+      const dataDir = path.join(root, 'data');
+      const codexHome = path.join(root, 'codex-home');
+      const signalsDir = path.join(root, 'signals');
+      const workspacesDir = path.join(root, 'workspaces');
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(signalsDir, { recursive: true });
+      fs.mkdirSync(workspacesDir, { recursive: true });
+      seedIsolatedCodexHome(codexHome);
+      const env = {
+        ...process.env,
+        CODEX_HUB_DATA_DIR: dataDir,
+        CODEX_HOME: codexHome,
+        CODEX_BIN: asyncMockBin,
+      };
+      return { root, dataDir, codexHome, signalsDir, workspacesDir, env };
+    }
+
+    async function spawnInitedMcp(env) {
+      const client = new McpStdioClient(mcpScriptPath, { env });
+      asyncSpawnedClients.push(client);
+      client.start();
+      const init = await client.request(
+        'initialize',
+        {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'codex-hub-async-verifier', version: '0.2.0' },
+        },
+        15000,
+      );
+      assert.equal(init?.serverInfo?.name, 'codex-hub');
+      client.notify('notifications/initialized', {});
+      return client;
+    }
+
+    function spawnSleeperProcess(stopFilePath = null) {
+      const script = stopFilePath
+        ? `const fs = require('node:fs'); const f = ${JSON.stringify(stopFilePath)}; const t = setInterval(() => { if (fs.existsSync(f)) { clearInterval(t); process.exit(0); } }, 30); setTimeout(() => process.exit(0), 60000);`
+        : `setTimeout(() => process.exit(0), 60000);`;
+      const child = spawn(process.execPath, ['-e', script], {
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      asyncSpawnedProcs.push(child.pid);
+      return child;
+    }
+
+    function forceKillPidBestEffort(pid) {
+      if (!Number.isSafeInteger(pid) || pid <= 0 || !isProcessAlivePid(pid)) return;
+      try {
+        if (process.platform === 'win32') {
+          execFileSync('taskkill.exe', ['/F', '/T', '/PID', String(pid)], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 4000,
+          });
+        } else {
+          process.kill(-pid, 'SIGKILL');
+        }
+      } catch {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    try {
+      // 10.1 Tool behavior: waitSeconds:0, sync omission, fast-job non-consuming re-read, codex_wait any/all/0/timeout/unknown, codex_resume async, codex_list.jobs
+      await runCheck('10.Async-Tools', 'waitSeconds:0, sync omission, fast-job re-read, codex_wait (any/all/0/timeout/unknown), async resume & codex_list.jobs', async () => {
+        const sb = createIsolatedAsyncSandbox('tools');
+        const ws1 = path.join(sb.workspacesDir, 'ws1');
+        fs.mkdirSync(ws1, { recursive: true });
+        const convId = crypto.randomUUID();
+        const client = await spawnInitedMcp(sb.env);
+
+        try {
+          // a. Omitting waitSeconds stays synchronous
+          const syncRes = await client.callTool('codex_run', {
+            cwd: ws1,
+            sandbox: 'workspace-write',
+            title: 'sync-default-job',
+            agyConversationId: convId,
+            prompt: makeMockPrompt({ delayMs: 80, finalMessage: 'SYNC_OK_RESULT' }),
+          });
+          assert.equal(syncRes.raw.isError, undefined);
+          assert.equal(syncRes.data.ok, true);
+          assert.equal(syncRes.data.status, 'completed');
+          assert.equal(syncRes.data.finalMessage, 'SYNC_OK_RESULT');
+          assert.match(syncRes.data.sessionId, /^[0-9a-fA-F-]{8,64}$/);
+
+          // b. Fast job finishing after codex_run(waitSeconds:0) returns and BEFORE first codex_wait -> retrievable & repeatable!
+          const fastDoneFile = path.join(sb.signalsDir, 'fast.done');
+          const tFastStart = Date.now();
+          const fastRun = await client.callTool('codex_run', {
+            cwd: ws1,
+            sandbox: 'read-only',
+            title: 'fast-race-job',
+            agyConversationId: convId,
+            waitSeconds: 0,
+            prompt: makeMockPrompt({
+              delayMs: 30,
+              doneFile: fastDoneFile,
+              finalMessage: 'FAST_COMPLETED_MSG',
+            }),
+          });
+          assert.equal(fastRun.data.ok, true);
+          assert.equal(fastRun.data.status, 'running');
+          assert.ok(typeof fastRun.data.jobId === 'string' && fastRun.data.jobId.startsWith('job_'));
+          assert.ok(Date.now() - tFastStart < 3000, 'waitSeconds: 0 must return promptly');
+
+          const fastDoneArrived = await waitForCondition(() => fs.existsSync(fastDoneFile), 8000, 25);
+          assert.ok(fastDoneArrived, 'Fast mock job should finish before first codex_wait');
+          await waitForCondition(() => {
+            const jPath = path.join(sb.dataDir, 'jobs', `${fastRun.data.jobId}.json`);
+            if (!fs.existsSync(jPath)) return false;
+            try {
+              return JSON.parse(fs.readFileSync(jPath, 'utf8')).status === 'completed';
+            } catch {
+              return false;
+            }
+          }, 8000, 25);
+
+          const waitFast1 = await client.callTool('codex_wait', {
+            jobIds: [fastRun.data.jobId],
+            mode: 'all',
+            waitSeconds: 5,
+          });
+          assert.equal(waitFast1.data.ok, true);
+          assert.equal(waitFast1.data.timedOut, false);
+          assert.equal(waitFast1.data.jobs[0].status, 'completed');
+          assert.equal(waitFast1.data.jobs[0].finalMessage, 'FAST_COMPLETED_MSG');
+
+          // Second read MUST return identical completed result (non-consuming)
+          const waitFast2 = await client.callTool('codex_wait', {
+            jobIds: [fastRun.data.jobId],
+            mode: 'all',
+            waitSeconds: 0,
+          });
+          assert.equal(waitFast2.data.ok, true);
+          assert.equal(waitFast2.data.timedOut, false);
+          assert.equal(waitFast2.data.jobs[0].status, 'completed');
+          assert.equal(waitFast2.data.jobs[0].finalMessage, 'FAST_COMPLETED_MSG');
+
+          // c. Launch 2 held jobs (1 write + 1 read-only) with waitSeconds: 0
+          const ready1 = path.join(sb.signalsDir, 'j1.ready');
+          const rel1 = path.join(sb.signalsDir, 'j1.release');
+          const ready2 = path.join(sb.signalsDir, 'j2.ready');
+          const rel2 = path.join(sb.signalsDir, 'j2.release');
+
+          const t0 = Date.now();
+          const run1 = await client.callTool('codex_run', {
+            cwd: ws1,
+            sandbox: 'workspace-write',
+            title: 'async-job-1',
+            agyConversationId: convId,
+            waitSeconds: 0,
+            prompt: makeMockPrompt({
+              readyFile: ready1,
+              waitForFile: rel1,
+              finalMessage: 'JOB_1_FINISHED',
+            }),
+          });
+          assert.equal(run1.data.ok, true);
+          assert.equal(run1.data.status, 'running');
+          assert.ok(Date.now() - t0 < 3000, 'waitSeconds: 0 should not block on held job');
+
+          const run2 = await client.callTool('codex_run', {
+            cwd: ws1,
+            sandbox: 'read-only',
+            title: 'async-job-2',
+            agyConversationId: convId,
+            waitSeconds: 0,
+            prompt: makeMockPrompt({
+              readyFile: ready2,
+              waitForFile: rel2,
+              finalMessage: 'JOB_2_FINISHED',
+            }),
+          });
+          assert.equal(run2.data.ok, true);
+          assert.equal(run2.data.status, 'running');
+
+          assert.ok(await waitForCondition(() => fs.existsSync(ready1) && fs.existsSync(ready2), 8000, 25));
+
+          // d. codex_list returns non-terminal jobs (incl. jobId, sessionId, status, cwd, worktreeRoot, startedAt)
+          const listWhileActive = await client.callTool('codex_list', {
+            agyConversationId: convId,
+            scope: 'current',
+          });
+          assert.equal(listWhileActive.data.ok, true);
+          const listedIds = (listWhileActive.data.jobs || []).map((j) => j.jobId);
+          assert.ok(listedIds.includes(run1.data.jobId), `codex_list.jobs missing job1: ${JSON.stringify(listWhileActive.data.jobs)}`);
+          assert.ok(listedIds.includes(run2.data.jobId), `codex_list.jobs missing job2: ${JSON.stringify(listWhileActive.data.jobs)}`);
+          const listedJ1 = listWhileActive.data.jobs.find((j) => j.jobId === run1.data.jobId);
+          assert.ok(listedJ1.sessionId && listedJ1.cwd && listedJ1.worktreeRoot && listedJ1.startedAt);
+
+          // e. codex_wait(waitSeconds: 0) non-blocking query
+          const poll0 = await client.callTool('codex_wait', {
+            jobIds: [run1.data.jobId, run2.data.jobId],
+            mode: 'any',
+            waitSeconds: 0,
+          });
+          assert.equal(poll0.data.ok, true);
+          assert.equal(poll0.data.timedOut, false);
+          assert.equal(poll0.data.jobs.length, 2);
+          assert.equal(poll0.data.jobs[0].status, 'running');
+          assert.equal(poll0.data.jobs[1].status, 'running');
+
+          // f. codex_wait timeout returns timedOut: true without killing jobs
+          const waitTimeout = await client.callTool('codex_wait', {
+            jobIds: [run1.data.jobId, run2.data.jobId],
+            mode: 'any',
+            waitSeconds: 1,
+          });
+          assert.equal(waitTimeout.data.ok, true);
+          assert.equal(waitTimeout.data.timedOut, true);
+          assert.equal(waitTimeout.data.jobs[0].status, 'running');
+          assert.equal(waitTimeout.data.jobs[1].status, 'running');
+
+          // g. Release job1 while job2 runs -> mode: "any" + unknown jobId only errors on unknown entry
+          fs.writeFileSync(rel1, 'go', 'utf8');
+          const waitAny = await client.callTool('codex_wait', {
+            jobIds: [run1.data.jobId, run2.data.jobId, 'job_unknown_missing_999'],
+            mode: 'any',
+            waitSeconds: 10,
+          });
+          assert.equal(waitAny.data.ok, true);
+          assert.equal(waitAny.data.timedOut, false);
+          assert.equal(waitAny.data.jobs.length, 3);
+          const anyJ1 = waitAny.data.jobs.find((j) => j.jobId === run1.data.jobId);
+          const anyJ2 = waitAny.data.jobs.find((j) => j.jobId === run2.data.jobId);
+          const anyUnk = waitAny.data.jobs.find((j) => j.jobId === 'job_unknown_missing_999');
+          assert.equal(anyJ1.status, 'completed');
+          assert.equal(anyJ1.finalMessage, 'JOB_1_FINISHED');
+          assert.equal(anyJ2.status, 'running');
+          assert.equal(anyUnk.ok, false);
+          assert.equal(anyUnk.errorCode, 'ERR_JOB_NOT_FOUND');
+
+          // h. Release job2 -> mode: "all" waits until all known jobs reach terminal state
+          fs.writeFileSync(rel2, 'go', 'utf8');
+          const waitAll = await client.callTool('codex_wait', {
+            jobIds: [run1.data.jobId, run2.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.equal(waitAll.data.ok, true);
+          assert.equal(waitAll.data.timedOut, false);
+          assert.equal(waitAll.data.jobs[0].status, 'completed');
+          assert.equal(waitAll.data.jobs[1].status, 'completed');
+          assert.equal(waitAll.data.jobs[1].finalMessage, 'JOB_2_FINISHED');
+
+          // i. codex_resume with waitSeconds: 0 -> codex_wait completes cleanly
+          const resumeAsync = await client.callTool('codex_resume', {
+            sessionId: anyJ1.sessionId,
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ delayMs: 40, finalMessage: 'RESUME_ASYNC_OK' }),
+          });
+          assert.equal(resumeAsync.data.ok, true);
+          assert.equal(resumeAsync.data.status, 'running');
+          const waitResume = await client.callTool('codex_wait', {
+            jobIds: [resumeAsync.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.equal(waitResume.data.jobs[0].status, 'completed');
+          assert.equal(waitResume.data.jobs[0].finalMessage, 'RESUME_ASYNC_OK');
+
+          // j. codex_list has 0 active jobs after all complete
+          const listAfter = await client.callTool('codex_list', {
+            agyConversationId: convId,
+            scope: 'current',
+          });
+          assert.deepEqual(listAfter.data.jobs, []);
+          assert.equal(client.stdoutPollution.length, 0);
+        } finally {
+          await client.stop();
+        }
+        return `sync omission, waitSeconds:0, fast-job idempotent re-read, any/all/0/timeout/unknown jobId, async resume & codex_list.jobs all passed`;
+      });
+
+      // 10.2 notifications/cancelled cancelling codex_wait does NOT cancel background job
+      await runCheck('10.Async-Tools', 'notifications/cancelled cancels codex_wait request WITHOUT cancelling background job', async () => {
+        const sb = createIsolatedAsyncSandbox('wait-cancel');
+        const ws = path.join(sb.workspacesDir, 'ws');
+        fs.mkdirSync(ws, { recursive: true });
+        const readyFile = path.join(sb.signalsDir, 'bg.ready');
+        const releaseFile = path.join(sb.signalsDir, 'bg.release');
+        const client = await spawnInitedMcp(sb.env);
+
+        try {
+          const runRes = await client.callTool('codex_run', {
+            cwd: ws,
+            sandbox: 'workspace-write',
+            title: 'survives-wait-cancel',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({
+              readyFile,
+              waitForFile: releaseFile,
+              finalMessage: 'SURVIVED_WAIT_CANCEL',
+            }),
+          });
+          assert.equal(runRes.data.ok, true);
+          assert.ok(await waitForCondition(() => fs.existsSync(readyFile), 8000, 25));
+          const { pid: bgChildPid } = JSON.parse(fs.readFileSync(readyFile, 'utf8'));
+          assert.ok(isProcessAlivePid(bgChildPid), 'Background child must be alive');
+
+          const { id: waitReqId, promise: waitProm } = client.callToolWithId(
+            'codex_wait',
+            { jobIds: [runRes.data.jobId], mode: 'all', waitSeconds: 30 },
+            15000,
+          );
+          await new Promise((r) => setTimeout(r, 200));
+          client.notify('notifications/cancelled', { requestId: waitReqId, reason: 'client-stop-waiting' });
+
+          const cancelledWait = await waitProm;
+          assert.equal(cancelledWait.data.ok, true);
+          assert.equal(cancelledWait.data.waitCancelled, true);
+          assert.equal(cancelledWait.data.timedOut, false);
+          assert.equal(cancelledWait.data.jobs[0].status, 'running');
+
+          // Background child MUST still be running!
+          await new Promise((r) => setTimeout(r, 150));
+          assert.ok(isProcessAlivePid(bgChildPid), 'Background Codex child MUST NOT be killed when codex_wait is cancelled!');
+
+          // Release and confirm completion via subsequent codex_wait
+          fs.writeFileSync(releaseFile, 'finish', 'utf8');
+          const doneWait = await client.callTool('codex_wait', {
+            jobIds: [runRes.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.equal(doneWait.data.ok, true);
+          assert.equal(doneWait.data.jobs[0].status, 'completed');
+          assert.equal(doneWait.data.jobs[0].finalMessage, 'SURVIVED_WAIT_CANCEL');
+        } finally {
+          fs.writeFileSync(releaseFile, 'cleanup', 'utf8');
+          await client.stop();
+        }
+        return `notifications/cancelled aborted codex_wait (waitCancelled=true) while background child stayed alive and completed`;
+      });
+
+      // 10.3 Cross-process admission (TWO independent MCP subprocesses): concurrent write race, Git subdir collision, sync <-> async blocking
+      await runCheck('10.Async-Admission', 'Two independent MCP processes: same-worktree write race -> 1 winner + ERR_WORKTREE_BUSY, Git subdir & sync<->async blocking', async () => {
+        const sb = createIsolatedAsyncSandbox('dual-mcp-race');
+        const gitRepo = path.join(sb.workspacesDir, 'repo');
+        const gitSub = path.join(gitRepo, 'packages', 'sub');
+        fs.mkdirSync(gitSub, { recursive: true });
+        execFileSync('git', ['init', '-q'], { cwd: gitRepo, windowsHide: true });
+        fs.writeFileSync(path.join(gitRepo, 'README.md'), 'init\n', 'utf8');
+
+        const mcp1 = await spawnInitedMcp(sb.env);
+        const mcp2 = await spawnInitedMcp(sb.env);
+
+        const readyRace1 = path.join(sb.signalsDir, 'race1.ready');
+        const readyRace2 = path.join(sb.signalsDir, 'race2.ready');
+        const relRace = path.join(sb.signalsDir, 'race.release');
+        const readySync = path.join(sb.signalsDir, 'sync.ready');
+        const relSync = path.join(sb.signalsDir, 'sync.release');
+
+        try {
+          // 10.3a Simultaneous dual-process write race on same worktree
+          const [r1, r2] = await Promise.all([
+            mcp1.callTool('codex_run', {
+              cwd: gitRepo,
+              sandbox: 'workspace-write',
+              title: 'race-proc-1',
+              waitSeconds: 0,
+              prompt: makeMockPrompt({ readyFile: readyRace1, waitForFile: relRace, finalMessage: 'RACE1' }),
+            }),
+            mcp2.callTool('codex_run', {
+              cwd: gitRepo,
+              sandbox: 'workspace-write',
+              title: 'race-proc-2',
+              waitSeconds: 0,
+              prompt: makeMockPrompt({ readyFile: readyRace2, waitForFile: relRace, finalMessage: 'RACE2' }),
+            }),
+          ]);
+
+          const winners = [r1, r2].filter((r) => r.data.ok === true);
+          const losers = [r1, r2].filter((r) => r.data.ok === false);
+          assert.equal(winners.length, 1, `Expected exactly 1 admission winner, got r1=${JSON.stringify(r1.data)} r2=${JSON.stringify(r2.data)}`);
+          assert.equal(losers.length, 1);
+          assert.equal(losers[0].raw.isError, true);
+          assert.equal(losers[0].data.errorCode, 'ERR_WORKTREE_BUSY');
+          assert.ok(Array.isArray(losers[0].data.conflictingJobs) && losers[0].data.conflictingJobs.length >= 1);
+          assert.equal(losers[0].data.conflictingJobs[0].jobId, winners[0].data.jobId);
+
+          const winnerClient = r1.data.ok ? mcp1 : mcp2;
+          const otherClient = r1.data.ok ? mcp2 : mcp1;
+          const winnerJobId = winners[0].data.jobId;
+          assert.ok(await waitForCondition(() => fs.existsSync(readyRace1) || fs.existsSync(readyRace2), 8000, 25));
+
+          // 10.3b Same Git repo subdirectory from other MCP process -> ERR_WORKTREE_BUSY
+          const subdirReject = await otherClient.callTool('codex_run', {
+            cwd: gitSub,
+            sandbox: 'workspace-write',
+            title: 'subdir-blocked',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'SHOULD_NOT_RUN' }),
+          });
+          assert.equal(subdirReject.raw.isError, true);
+          assert.equal(subdirReject.data.errorCode, 'ERR_WORKTREE_BUSY');
+
+          // 10.3c Async holding -> Sync call on other MCP process rejected immediately!
+          const syncBlocked = await otherClient.callTool('codex_run', {
+            cwd: gitRepo,
+            sandbox: 'workspace-write',
+            title: 'sync-blocked-by-async',
+            prompt: makeMockPrompt({ finalMessage: 'SHOULD_NOT_RUN' }),
+          });
+          assert.equal(syncBlocked.raw.isError, true);
+          assert.equal(syncBlocked.data.errorCode, 'ERR_WORKTREE_BUSY');
+          assert.ok(syncBlocked.data.conflictingJobs.some((j) => j.jobId === winnerJobId));
+
+          // Release async winner & wait completion
+          fs.writeFileSync(relRace, 'done', 'utf8');
+          const raceDone = await winnerClient.callTool('codex_wait', {
+            jobIds: [winnerJobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.equal(raceDone.data.jobs[0].status, 'completed');
+
+          // 10.3d Sync holding on mcp1 -> Async call on mcp2 rejected with ERR_WORKTREE_BUSY!
+          const syncHolderProm = mcp1.callTool('codex_run', {
+            cwd: gitRepo,
+            sandbox: 'workspace-write',
+            title: 'sync-holder',
+            prompt: makeMockPrompt({ readyFile: readySync, waitForFile: relSync, finalMessage: 'SYNC_HOLDER_OK' }),
+          });
+          assert.ok(await waitForCondition(() => fs.existsSync(readySync), 8000, 25));
+
+          const asyncBlocked = await mcp2.callTool('codex_run', {
+            cwd: gitRepo,
+            sandbox: 'workspace-write',
+            title: 'async-blocked-by-sync',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'SHOULD_NOT_RUN' }),
+          });
+          assert.equal(asyncBlocked.raw.isError, true);
+          assert.equal(asyncBlocked.data.errorCode, 'ERR_WORKTREE_BUSY');
+          assert.ok(Array.isArray(asyncBlocked.data.conflictingJobs) && asyncBlocked.data.conflictingJobs.length >= 1);
+
+          fs.writeFileSync(relSync, 'go', 'utf8');
+          const syncHolderRes = await syncHolderProm;
+          assert.equal(syncHolderRes.data.ok, true);
+          assert.equal(syncHolderRes.data.finalMessage, 'SYNC_HOLDER_OK');
+        } finally {
+          fs.writeFileSync(relRace, 'cleanup', 'utf8');
+          fs.writeFileSync(relSync, 'cleanup', 'utf8');
+          await mcp1.stop();
+          await mcp2.stop();
+        }
+        return `2-process race: 1 admitted + 1 ERR_WORKTREE_BUSY; Git subdir blocked; async->sync & sync->async both mutually blocked`;
+      });
+
+      // 10.4 Concurrency rules: write+RO+worktree parallel, 3-slot limit (incl. starting/orphaned/RO), danger-full-access, ERR_SESSION_BUSY & ERR_SESSION_HAS_ACTIVE_JOB
+      await runCheck('10.Async-Admission', 'Parallel write+RO+worktree, 3-slot ERR_SLOTS_FULL (starting/orphaned/RO), danger-full-access & active session archive/delete guard', async () => {
+        const sb = createIsolatedAsyncSandbox('slots-and-rules');
+        const wsA = path.join(sb.workspacesDir, 'wsA');
+        const wsB = path.join(sb.workspacesDir, 'wsB');
+        const wsWt = path.join(sb.workspacesDir, 'wsWt');
+        fs.mkdirSync(wsA, { recursive: true });
+        fs.mkdirSync(wsB, { recursive: true });
+        fs.mkdirSync(wsWt, { recursive: true });
+
+        const mcp1 = await spawnInitedMcp(sb.env);
+        const mcp2 = await spawnInitedMcp(sb.env);
+
+        const readyW = path.join(sb.signalsDir, 'w.ready');
+        const relW = path.join(sb.signalsDir, 'w.rel');
+        const readyRo = path.join(sb.signalsDir, 'ro.ready');
+        const relRo = path.join(sb.signalsDir, 'ro.rel');
+        const readyWt = path.join(sb.signalsDir, 'wt.ready');
+        const relWt = path.join(sb.signalsDir, 'wt.rel');
+        const readyD = path.join(sb.signalsDir, 'd.ready');
+        const relD = path.join(sb.signalsDir, 'd.rel');
+        const relRoSlot = path.join(sb.signalsDir, 'roslot.rel');
+        let orphanSlotChild = null;
+
+        try {
+          // 10.4a Write + Read-Only + worktree:true all pass admission in parallel (3 slots)
+          const jW = await mcp1.callTool('codex_run', {
+            cwd: wsA,
+            sandbox: 'workspace-write',
+            title: 'slot1-write',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ readyFile: readyW, waitForFile: relW, finalMessage: 'W_OK' }),
+          });
+          assert.equal(jW.data.ok, true);
+
+          const jRo = await mcp2.callTool('codex_run', {
+            cwd: wsA,
+            sandbox: 'read-only',
+            title: 'slot2-readonly',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ readyFile: readyRo, waitForFile: relRo, finalMessage: 'RO_OK' }),
+          });
+          assert.equal(jRo.data.ok, true, `Read-only must run in parallel with write: ${JSON.stringify(jRo.data)}`);
+
+          const jWt = await mcp2.callTool('codex_run', {
+            cwd: wsA,
+            sandbox: 'workspace-write',
+            worktree: true,
+            title: 'slot3-worktree',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({
+              readyFile: readyWt,
+              waitForFile: relWt,
+              worktreeCwd: wsWt,
+              finalMessage: 'WT_OK',
+            }),
+          });
+          assert.equal(jWt.data.ok, true, `worktree:true write must not conflict with current worktree lock: ${JSON.stringify(jWt.data)}`);
+
+          assert.ok(
+            await waitForCondition(
+              () => fs.existsSync(readyW) && fs.existsSync(readyRo) && fs.existsSync(readyWt),
+              8000,
+              25,
+            ),
+          );
+
+          // Verify worktree:true job recorded its actual worktreeRoot separately from wsA
+          const expectedWtRoot = canonicalPath(wsWt).toLowerCase();
+          const wtRootUpdated = await waitForCondition(async () => {
+            const snap = await mcp2.callTool('codex_wait', {
+              jobIds: [jWt.data.jobId],
+              waitSeconds: 0,
+            });
+            const root = snap.data.jobs[0]?.worktreeRoot;
+            return root && canonicalPath(root).toLowerCase() === expectedWtRoot ? snap : null;
+          }, 5000, 30);
+          assert.ok(
+            wtRootUpdated,
+            `Expected worktreeRoot to update to ${expectedWtRoot}`,
+          );
+
+          // 4th task -> ERR_SLOTS_FULL
+          const j4 = await mcp1.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'read-only',
+            title: 'slot4-rejected',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'NOPE' }),
+          });
+          assert.equal(j4.raw.isError, true);
+          assert.equal(j4.data.errorCode, 'ERR_SLOTS_FULL');
+          assert.equal(j4.data.conflictingJobs.length, 3);
+
+          // Active session guards: ERR_SESSION_BUSY on resume, ERR_SESSION_HAS_ACTIVE_JOB on archive & delete
+          const { sessionId: activeSid } = JSON.parse(fs.readFileSync(readyW, 'utf8'));
+          assert.ok(
+            await waitForCondition(async () => {
+              const s = await mcp1.callTool('codex_wait', { jobIds: [jW.data.jobId], waitSeconds: 0 });
+              return s.data.jobs[0]?.sessionId === activeSid;
+            }, 5000, 30),
+          );
+
+          const busyResume = await mcp2.callTool('codex_resume', {
+            sessionId: activeSid,
+            prompt: 'should be blocked',
+          });
+          assert.equal(busyResume.raw.isError, true);
+          assert.equal(busyResume.data.errorCode, 'ERR_SESSION_BUSY');
+
+          const activeArchive = await mcp2.callTool('codex_archive', { sessionId: activeSid });
+          assert.equal(activeArchive.raw.isError, true);
+          assert.equal(activeArchive.data.errorCode, 'ERR_SESSION_HAS_ACTIVE_JOB');
+          assert.ok(activeArchive.data.conflictingJobs.some((j) => j.jobId === jW.data.jobId));
+
+          const activeDelete = await mcp2.callTool('codex_delete', { sessionId: activeSid });
+          assert.equal(activeDelete.raw.isError, true);
+          assert.equal(activeDelete.data.errorCode, 'ERR_SESSION_HAS_ACTIVE_JOB');
+          assert.ok(activeDelete.data.conflictingJobs.some((j) => j.jobId === jW.data.jobId));
+
+          // Release all 3 jobs
+          fs.writeFileSync(relW, 'go', 'utf8');
+          fs.writeFileSync(relRo, 'go', 'utf8');
+          fs.writeFileSync(relWt, 'go', 'utf8');
+          const all3Done = await mcp1.callTool('codex_wait', {
+            jobIds: [jW.data.jobId, jRo.data.jobId, jWt.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.ok(all3Done.data.jobs.every((j) => j.status === 'completed'));
+
+          // 10.4b Explicitly verify starting + orphaned + read-only count toward the 3 execution slots!
+          orphanSlotChild = spawnSleeperProcess();
+          const orphanStartTime = lib.getProcessStartTime(orphanSlotChild.pid, { noCache: true });
+          assert.ok(orphanStartTime, 'Expected valid OS start time for sleeper child');
+          const selfStartTime = lib.getCurrentProcessStartTime();
+          const nowIso = new Date().toISOString();
+          const jobsDir = path.join(sb.dataDir, 'jobs');
+          fs.mkdirSync(jobsDir, { recursive: true });
+          const startingJobFile = path.join(jobsDir, 'job_slot_starting_1.json');
+          const orphanedJobFile = path.join(jobsDir, 'job_slot_orphaned_2.json');
+          fs.writeFileSync(
+            startingJobFile,
+            JSON.stringify({
+              jobId: 'job_slot_starting_1',
+              status: 'starting',
+              title: 'slot-starting',
+              cwd: wsA,
+              worktreeRoot: canonicalPath(wsA),
+              worktree: false,
+              sandbox: 'read-only',
+              isWriter: false,
+              pid: null,
+              pidStartTime: null,
+              ownerPid: process.pid,
+              ownerStartTime: selfStartTime,
+              startedAt: nowIso,
+              updatedAt: nowIso,
+              revision: 1,
+            }),
+            'utf8',
+          );
+          fs.writeFileSync(
+            orphanedJobFile,
+            JSON.stringify({
+              jobId: 'job_slot_orphaned_2',
+              status: 'orphaned',
+              title: 'slot-orphaned',
+              cwd: wsA,
+              worktreeRoot: canonicalPath(wsA),
+              worktree: false,
+              sandbox: 'read-only',
+              isWriter: false,
+              pid: orphanSlotChild.pid,
+              pidStartTime: orphanStartTime,
+              ownerPid: 999999999,
+              ownerStartTime: '120000000000000000',
+              startedAt: nowIso,
+              updatedAt: nowIso,
+              revision: 1,
+            }),
+            'utf8',
+          );
+
+          // 3rd slot taken by a real read-only running job -> admitted!
+          const jRo3 = await mcp1.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'read-only',
+            title: 'slot-ro-3',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ waitForFile: relRoSlot, finalMessage: 'RO3_OK' }),
+          });
+          assert.equal(jRo3.data.ok, true, `3rd slot (starting+orphaned+ro) should succeed: ${JSON.stringify(jRo3.data)}`);
+
+          // 4th job -> ERR_SLOTS_FULL with all 3 statuses counted!
+          const jFullMix = await mcp2.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'read-only',
+            title: 'slot-4-over-mix',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'NOPE' }),
+          });
+          assert.equal(jFullMix.raw.isError, true);
+          assert.equal(jFullMix.data.errorCode, 'ERR_SLOTS_FULL');
+          const mixStatuses = new Set(jFullMix.data.conflictingJobs.map((j) => j.status));
+          assert.ok(mixStatuses.has('starting'), 'starting job must count toward slot limit');
+          assert.ok(mixStatuses.has('orphaned'), 'orphaned job must count toward slot limit');
+          assert.ok(mixStatuses.has('running'), 'running read-only job must count toward slot limit');
+
+          fs.writeFileSync(relRoSlot, 'go', 'utf8');
+          await mcp1.callTool('codex_wait', { jobIds: [jRo3.data.jobId], mode: 'all', waitSeconds: 10 });
+          fs.rmSync(startingJobFile, { force: true });
+          fs.rmSync(orphanedJobFile, { force: true });
+          forceKillPidBestEffort(orphanSlotChild.pid);
+          orphanSlotChild = null;
+
+          // 10.4c danger-full-access global write exclusivity (both directions!)
+          // Direction 1: active normal write in wsA blocks incoming danger-full-access in DIFFERENT wsB
+          const readyNorm = path.join(sb.signalsDir, 'norm.ready');
+          const relNorm = path.join(sb.signalsDir, 'norm.rel');
+          const jNorm = await mcp1.callTool('codex_run', {
+            cwd: wsA,
+            sandbox: 'workspace-write',
+            title: 'normal-write-blocks-danger',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ readyFile: readyNorm, waitForFile: relNorm, finalMessage: 'NORM_OK' }),
+          });
+          assert.equal(jNorm.data.ok, true);
+          assert.ok(await waitForCondition(() => fs.existsSync(readyNorm), 8000, 25));
+
+          const dangerBlocked = await mcp2.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'danger-full-access',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'NOPE' }),
+          });
+          assert.equal(dangerBlocked.raw.isError, true);
+          assert.equal(dangerBlocked.data.errorCode, 'ERR_WORKTREE_BUSY');
+
+          fs.writeFileSync(relNorm, 'go', 'utf8');
+          await mcp1.callTool('codex_wait', { jobIds: [jNorm.data.jobId], mode: 'all', waitSeconds: 10 });
+
+          // Direction 2: active danger-full-access in wsA blocks ANY new write job (other dir & worktree:true)
+          const jDanger = await mcp1.callTool('codex_run', {
+            cwd: wsA,
+            sandbox: 'danger-full-access',
+            title: 'danger-global-write',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ readyFile: readyD, waitForFile: relD, finalMessage: 'DANGER_OK' }),
+          });
+          assert.equal(jDanger.data.ok, true);
+          assert.ok(await waitForCondition(() => fs.existsSync(readyD), 8000, 25));
+
+          // Any new write job (different workspace AND even worktree: true!) must be rejected with ERR_WORKTREE_BUSY
+          const wOtherDir = await mcp2.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'workspace-write',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'NOPE' }),
+          });
+          assert.equal(wOtherDir.raw.isError, true);
+          assert.equal(wOtherDir.data.errorCode, 'ERR_WORKTREE_BUSY');
+
+          const wWorktree = await mcp2.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'workspace-write',
+            worktree: true,
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'NOPE' }),
+          });
+          assert.equal(wWorktree.raw.isError, true);
+          assert.equal(wWorktree.data.errorCode, 'ERR_WORKTREE_BUSY');
+
+          // Read-only is still allowed alongside danger-full-access
+          const roAlongsideDanger = await mcp2.callTool('codex_run', {
+            cwd: wsB,
+            sandbox: 'read-only',
+            prompt: makeMockPrompt({ delayMs: 20, finalMessage: 'RO_ALONGSIDE_DANGER' }),
+          });
+          assert.equal(roAlongsideDanger.data.ok, true);
+          assert.equal(roAlongsideDanger.data.finalMessage, 'RO_ALONGSIDE_DANGER');
+
+          fs.writeFileSync(relD, 'done', 'utf8');
+          const dDone = await mcp1.callTool('codex_wait', {
+            jobIds: [jDanger.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.equal(dDone.data.jobs[0].status, 'completed');
+        } finally {
+          for (const f of [relW, relRo, relWt, relD, relRoSlot]) {
+            try { fs.writeFileSync(f, 'cleanup', 'utf8'); } catch {}
+          }
+          if (orphanSlotChild) forceKillPidBestEffort(orphanSlotChild.pid);
+          await mcp1.stop();
+          await mcp2.stop();
+        }
+        return `write+RO+worktree parallel OK, 4th -> ERR_SLOTS_FULL (starting/orphaned/RO all counted), danger-full-access blocks all writes, active session archive/delete -> ERR_SESSION_HAS_ACTIVE_JOB`;
+      });
+
+      // 10.5 Lifecycle: live-owner immutability, owner-crash -> orphaned (retains lock) -> lost (releases lock), cross-process & orphan codex_cancel, PID-reuse refusal
+      await runCheck('10.Async-Lifecycle', 'Live-owner protection, orphaned->lost lock transition, cross-process/orphan tree cancel & PID-reuse refusal', async () => {
+        const sb = createIsolatedAsyncSandbox('lifecycle');
+        const wsLive = path.join(sb.workspacesDir, 'wsLive');
+        const wsOrphan = path.join(sb.workspacesDir, 'wsOrphan');
+        const wsTree = path.join(sb.workspacesDir, 'wsTree');
+        fs.mkdirSync(wsLive, { recursive: true });
+        fs.mkdirSync(wsOrphan, { recursive: true });
+        fs.mkdirSync(wsTree, { recursive: true });
+
+        const mcp1 = await spawnInitedMcp(sb.env);
+        let mcp2 = null;
+        let orphanChildPid = null;
+        let treeParentPid = null;
+        let treeGrandchildPid = null;
+        let innocentPid = null;
+
+        try {
+          // 10.5a Start live job in mcp1; boot fresh mcp2 and prove mcp2 NEVER modifies live-owner jobs
+          const readyLive = path.join(sb.signalsDir, 'live.ready');
+          const relLive = path.join(sb.signalsDir, 'live.rel');
+          const jLive = await mcp1.callTool('codex_run', {
+            cwd: wsLive,
+            sandbox: 'workspace-write',
+            title: 'live-owner-job',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ readyFile: readyLive, waitForFile: relLive, finalMessage: 'LIVE' }),
+          });
+          assert.equal(jLive.data.ok, true);
+          assert.ok(await waitForCondition(() => fs.existsSync(readyLive), 8000, 25));
+          const { pid: liveChildPid } = JSON.parse(fs.readFileSync(readyLive, 'utf8'));
+          const liveJobPath = path.join(sb.dataDir, 'jobs', `${jLive.data.jobId}.json`);
+          // Wait for pidStartTime to populate so snapshot is settled before mcp2 starts
+          await waitForCondition(() => {
+            try {
+              return Boolean(JSON.parse(fs.readFileSync(liveJobPath, 'utf8')).pidStartTime);
+            } catch {
+              return false;
+            }
+          }, 8000, 50);
+
+          // Also seed a starting job owned by THIS live process
+          const liveStartId = 'job_live_owner_starting_1';
+          const liveStartPath = path.join(sb.dataDir, 'jobs', `${liveStartId}.json`);
+          const fixedUpdatedAt = '2026-01-01T00:00:00.000Z';
+          fs.writeFileSync(
+            liveStartPath,
+            JSON.stringify({
+              jobId: liveStartId,
+              status: 'starting',
+              title: 'live-owner-starting',
+              cwd: wsTree,
+              worktreeRoot: canonicalPath(wsTree),
+              worktree: false,
+              sandbox: 'read-only',
+              isWriter: false,
+              pid: null,
+              pidStartTime: null,
+              ownerPid: process.pid,
+              ownerStartTime: lib.getCurrentProcessStartTime(),
+              startedAt: fixedUpdatedAt,
+              updatedAt: fixedUpdatedAt,
+              revision: 7,
+            }),
+            'utf8',
+          );
+
+          // Spawn brand-new mcp2 (runs startup reconcileActiveJobs) & call codex_list + codex_wait
+          mcp2 = await spawnInitedMcp(sb.env);
+          await mcp2.callTool('codex_list', {});
+          const checkLiveViaMcp2 = await mcp2.callTool('codex_wait', {
+            jobIds: [jLive.data.jobId, liveStartId],
+            waitSeconds: 0,
+          });
+          assert.equal(checkLiveViaMcp2.data.jobs[0].status, 'running');
+          assert.equal(checkLiveViaMcp2.data.jobs[1].status, 'starting');
+          const afterLiveStartDisk = JSON.parse(fs.readFileSync(liveStartPath, 'utf8'));
+          assert.equal(afterLiveStartDisk.status, 'starting');
+          assert.equal(afterLiveStartDisk.revision, 7, 'New MCP process MUST NOT modify job with alive owner!');
+          assert.equal(afterLiveStartDisk.updatedAt, fixedUpdatedAt);
+          fs.rmSync(liveStartPath, { force: true });
+
+          // 10.5b Cross-process codex_cancel (mcp2 cancels job started by mcp1!)
+          const crossCancel = await mcp2.callTool('codex_cancel', { jobId: jLive.data.jobId });
+          assert.equal(crossCancel.data.ok, true, `Cross-process cancel failed: ${JSON.stringify(crossCancel.data)}`);
+          assert.equal(crossCancel.data.status, 'cancelled');
+          assert.ok(
+            await waitForCondition(() => !isProcessAlivePid(liveChildPid), 5000, 30),
+            `Cross-process cancelled child PID ${liveChildPid} must exit`,
+          );
+          // Write lock on wsLive is immediately released
+          const afterCancelRun = await mcp2.callTool('codex_run', {
+            cwd: wsLive,
+            sandbox: 'workspace-write',
+            prompt: makeMockPrompt({ delayMs: 20, finalMessage: 'POST_CANCEL_OK' }),
+          });
+          assert.equal(afterCancelRun.data.ok, true);
+
+          // 10.5c Owner exits while child stays alive -> orphaned (keeps write lock) -> child exits -> lost (releases write lock)
+          const orphanStopFile = path.join(sb.signalsDir, 'orphan1.stop');
+          const orphanJobId = 'job_orphan_lifecycle_1';
+          const orphanJobPath = path.join(sb.dataDir, 'jobs', `${orphanJobId}.json`);
+          const ownerHelperScript = `
+            const { spawn } = require('node:child_process');
+            const fs = require('node:fs');
+            const childCode = "const fs = require('node:fs'); const f = " + JSON.stringify(${JSON.stringify(orphanStopFile)}) + "; const t = setInterval(() => { if (fs.existsSync(f)) { clearInterval(t); process.exit(0); } }, 30); setTimeout(() => process.exit(0), 60000);";
+            const ch = spawn(process.execPath, ['-e', childCode], { detached: true, windowsHide: true, stdio: 'ignore' });
+            ch.unref();
+            console.log(JSON.stringify({ ownerPid: process.pid, childPid: ch.pid }));
+            process.exit(0);
+          `;
+          const ownerOut = execFileSync(process.execPath, ['-e', ownerHelperScript], {
+            encoding: 'utf8',
+            windowsHide: true,
+            timeout: 10000,
+          });
+          const { ownerPid: deadOwnerPid, childPid } = JSON.parse(ownerOut.trim());
+          orphanChildPid = childPid;
+          asyncSpawnedProcs.push(orphanChildPid);
+          assert.ok(await waitForCondition(() => !isProcessAlivePid(deadOwnerPid), 5000, 25), 'Owner helper must have exited');
+          assert.ok(isProcessAlivePid(orphanChildPid), 'Orphan child must still be alive');
+
+          const orphanChildStart = lib.getProcessStartTime(orphanChildPid, { noCache: true });
+          assert.ok(orphanChildStart, 'Expected valid start time for orphan child');
+          const nowIso = new Date().toISOString();
+          fs.writeFileSync(
+            orphanJobPath,
+            JSON.stringify({
+              jobId: orphanJobId,
+              status: 'running',
+              title: 'will-become-orphaned',
+              cwd: wsOrphan,
+              worktreeRoot: canonicalPath(wsOrphan),
+              worktree: false,
+              sandbox: 'workspace-write',
+              isWriter: true,
+              pid: orphanChildPid,
+              pidStartTime: orphanChildStart,
+              ownerPid: deadOwnerPid,
+              ownerStartTime: orphanChildStart,
+              startedAt: nowIso,
+              updatedAt: nowIso,
+              revision: 1,
+            }),
+            'utf8',
+          );
+
+          // Reconcile via mcp2 -> status MUST become 'orphaned' and KEEP write lock!
+          const orphanWait1 = await mcp2.callTool('codex_wait', { jobIds: [orphanJobId], waitSeconds: 0 });
+          assert.equal(orphanWait1.data.jobs[0].status, 'orphaned');
+
+          const blockedByOrphan = await mcp2.callTool('codex_run', {
+            cwd: wsOrphan,
+            sandbox: 'workspace-write',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({ finalMessage: 'BLOCKED' }),
+          });
+          assert.equal(blockedByOrphan.raw.isError, true);
+          assert.equal(blockedByOrphan.data.errorCode, 'ERR_WORKTREE_BUSY');
+          assert.equal(blockedByOrphan.data.conflictingJobs[0].status, 'orphaned');
+
+          // Now let orphan child exit -> status MUST become 'lost' (NOT 'completed') and RELEASE write lock!
+          fs.writeFileSync(orphanStopFile, 'exit', 'utf8');
+          assert.ok(await waitForCondition(() => !isProcessAlivePid(orphanChildPid), 5000, 30));
+          orphanChildPid = null;
+
+          const lostWait = await mcp2.callTool('codex_wait', { jobIds: [orphanJobId], waitSeconds: 0 });
+          assert.equal(lostWait.data.jobs[0].status, 'lost');
+
+          const afterLostRun = await mcp2.callTool('codex_run', {
+            cwd: wsOrphan,
+            sandbox: 'workspace-write',
+            prompt: makeMockPrompt({ delayMs: 20, finalMessage: 'LOCK_RELEASED_AFTER_LOST' }),
+          });
+          assert.equal(afterLostRun.data.ok, true);
+          assert.equal(afterLostRun.data.finalMessage, 'LOCK_RELEASED_AFTER_LOST');
+
+          // 10.5d Cancel an orphaned job with a grandchild process (process tree kill!)
+          const treeMetaFile = path.join(sb.signalsDir, 'tree.json');
+          const treeParentCode = `
+            const { spawn } = require('node:child_process');
+            const fs = require('node:fs');
+            const gc = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 60000)'], { windowsHide: true, stdio: 'ignore' });
+            fs.writeFileSync(${JSON.stringify(treeMetaFile)}, JSON.stringify({ parentPid: process.pid, grandchildPid: gc.pid }), 'utf8');
+            setTimeout(() => process.exit(0), 60000);
+          `;
+          const treeParent = spawn(process.execPath, ['-e', treeParentCode], {
+            detached: true,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          treeParent.unref();
+          assert.ok(await waitForCondition(() => fs.existsSync(treeMetaFile), 8000, 25));
+          const treeInfo = JSON.parse(fs.readFileSync(treeMetaFile, 'utf8'));
+          treeParentPid = treeInfo.parentPid;
+          treeGrandchildPid = treeInfo.grandchildPid;
+          asyncSpawnedProcs.push(treeParentPid, treeGrandchildPid);
+          assert.ok(isProcessAlivePid(treeParentPid) && isProcessAlivePid(treeGrandchildPid));
+
+          const treeStartTime = lib.getProcessStartTime(treeParentPid, { noCache: true });
+          const orphanTreeJobId = 'job_orphan_tree_cancel_1';
+          fs.writeFileSync(
+            path.join(sb.dataDir, 'jobs', `${orphanTreeJobId}.json`),
+            JSON.stringify({
+              jobId: orphanTreeJobId,
+              status: 'running',
+              title: 'orphan-tree-job',
+              cwd: wsTree,
+              worktreeRoot: canonicalPath(wsTree),
+              worktree: false,
+              sandbox: 'workspace-write',
+              isWriter: true,
+              pid: treeParentPid,
+              pidStartTime: treeStartTime,
+              ownerPid: 999999999,
+              ownerStartTime: '120000000000000000',
+              startedAt: nowIso,
+              updatedAt: nowIso,
+              revision: 1,
+            }),
+            'utf8',
+          );
+
+          const orphanList = await mcp2.callTool('codex_wait', { jobIds: [orphanTreeJobId], waitSeconds: 0 });
+          assert.equal(orphanList.data.jobs[0].status, 'orphaned');
+
+          const cancelOrphan = await mcp2.callTool('codex_cancel', { jobId: orphanTreeJobId });
+          assert.equal(cancelOrphan.data.ok, true);
+          assert.equal(cancelOrphan.data.status, 'cancelled');
+          assert.ok(
+            await waitForCondition(
+              () => !isProcessAlivePid(treeParentPid) && !isProcessAlivePid(treeGrandchildPid),
+              5000,
+              30,
+            ),
+            'Orphan process tree (parent + grandchild) MUST be terminated!',
+          );
+          treeParentPid = null;
+          treeGrandchildPid = null;
+
+          // 10.5e PID reuse / start-time mismatch MUST refuse termination and leave innocent process ALIVE!
+          const innocentChild = spawnSleeperProcess();
+          innocentPid = innocentChild.pid;
+          const wrongStartTime = '120000000000000000';
+
+          const directMismatch = lib.killProcessTreeByPid(innocentPid, wrongStartTime);
+          assert.equal(directMismatch.ok, false);
+          assert.equal(directMismatch.killed, false);
+          assert.equal(directMismatch.errorCode, 'ERR_PID_START_TIME_MISMATCH');
+          assert.ok(isProcessAlivePid(innocentPid), 'Innocent process MUST stay alive on start-time mismatch!');
+
+          const directMissing = lib.killProcessTreeByPid(innocentPid, null);
+          assert.equal(directMissing.ok, false);
+          assert.equal(directMissing.errorCode, 'ERR_MISSING_START_TIME');
+          assert.ok(isProcessAlivePid(innocentPid), 'Innocent process MUST stay alive when start time is missing!');
+
+          const pidReuseJobId = 'job_pid_reuse_guard_1';
+          fs.writeFileSync(
+            path.join(sb.dataDir, 'jobs', `${pidReuseJobId}.json`),
+            JSON.stringify({
+              jobId: pidReuseJobId,
+              status: 'orphaned',
+              title: 'pid-reuse-guard',
+              cwd: wsTree,
+              worktreeRoot: canonicalPath(wsTree),
+              worktree: false,
+              sandbox: 'read-only',
+              isWriter: false,
+              pid: innocentPid,
+              pidStartTime: wrongStartTime,
+              ownerPid: 999999999,
+              ownerStartTime: wrongStartTime,
+              startedAt: nowIso,
+              updatedAt: nowIso,
+              revision: 1,
+            }),
+            'utf8',
+          );
+
+          const cancelReuse = await mcp2.callTool('codex_cancel', { jobId: pidReuseJobId });
+          assert.equal(cancelReuse.raw.isError, true);
+          assert.equal(cancelReuse.data.ok, false);
+          assert.equal(cancelReuse.data.errorCode, 'ERR_PID_START_TIME_MISMATCH');
+          assert.ok(isProcessAlivePid(innocentPid), 'codex_cancel MUST NOT kill process whose start time mismatches!');
+        } finally {
+          for (const pid of [orphanChildPid, treeParentPid, treeGrandchildPid, innocentPid]) {
+            if (pid) forceKillPidBestEffort(pid);
+          }
+          await mcp1.stop();
+          if (mcp2) await mcp2.stop();
+        }
+        return `live-owner untouched; owner-exit->orphaned (lock held)->lost (lock freed); cross-proc & orphan tree killed; PID-reuse mismatch refused (innocent alive)`;
+      });
+
+      // 10.6 Windows EPERM/EBUSY rename backoff retry unit test + 24h terminal job retention cleanup
+      await runCheck('10.Async-Lifecycle', 'Windows EPERM/EBUSY atomic rename backoff retry & 24h terminal job retention cleanup', async () => {
+        const retryDir = path.join(asyncRoot, 'rename-retry-unit');
+        fs.mkdirSync(retryDir, { recursive: true });
+
+        // a. Retry succeeds on attempt 4 after EPERM, EBUSY, EACCES
+        const failCodes = ['EPERM', 'EBUSY', 'EACCES'];
+        let calls = 0;
+        const sleepDelays = [];
+        const resOk = lib.atomicRenameWithRetry('src.tmp', 'dst.json', {
+          maxAttempts: 5,
+          delayMs: 35,
+          renameSync: () => {
+            calls++;
+            if (calls <= failCodes.length) {
+              const err = new Error(`mock ${failCodes[calls - 1]}`);
+              err.code = failCodes[calls - 1];
+              throw err;
+            }
+          },
+          sleepSync: (ms) => sleepDelays.push(ms),
+        });
+        assert.equal(resOk.ok, true);
+        assert.equal(resOk.attempts, 4);
+        assert.deepEqual(sleepDelays, [35, 35, 35]);
+
+        // b. Exhausted retries rethrows EPERM after maxAttempts
+        let exhaustCalls = 0;
+        assert.throws(
+          () =>
+            lib.atomicRenameWithRetry('src.tmp', 'dst.json', {
+              maxAttempts: 5,
+              delayMs: 10,
+              renameSync: () => {
+                exhaustCalls++;
+                const err = new Error('persistent EPERM');
+                err.code = 'EPERM';
+                throw err;
+              },
+              sleepSync: () => {},
+            }),
+          (err) => err?.code === 'EPERM',
+        );
+        assert.equal(exhaustCalls, 5);
+
+        // c. Non-retryable ENOENT fails immediately on attempt 1
+        let enoentCalls = 0;
+        assert.throws(
+          () =>
+            lib.atomicRenameWithRetry('missing.tmp', 'dst.json', {
+              maxAttempts: 5,
+              delayMs: 10,
+              renameSync: () => {
+                enoentCalls++;
+                const err = new Error('ENOENT');
+                err.code = 'ENOENT';
+                throw err;
+              },
+              sleepSync: () => assert.fail('Must not sleep on non-retryable ENOENT'),
+            }),
+          (err) => err?.code === 'ENOENT',
+        );
+        assert.equal(enoentCalls, 1);
+
+        // d. writeJsonAtomic with EPERM + EBUSY transient failure succeeds & leaves 0 .tmp files
+        const targetJson = path.join(retryDir, 'job-state.json');
+        let realRenameAttempt = 0;
+        lib.writeJsonAtomic(
+          targetJson,
+          { jobId: 'job_retry_ok', ok: true },
+          {
+            maxAttempts: 5,
+            delayMs: 5,
+            sleepSync: () => {},
+            renameSync: (src, dest) => {
+              realRenameAttempt++;
+              if (realRenameAttempt <= 2) {
+                const err = new Error('transient lock');
+                err.code = realRenameAttempt === 1 ? 'EPERM' : 'EBUSY';
+                throw err;
+              }
+              fs.renameSync(src, dest);
+            },
+          },
+        );
+        assert.equal(realRenameAttempt, 3);
+        assert.deepEqual(JSON.parse(fs.readFileSync(targetJson, 'utf8')), { jobId: 'job_retry_ok', ok: true });
+        assert.equal(
+          fs.readdirSync(retryDir).some((n) => n.includes('.tmp-')),
+          false,
+          'writeJsonAtomic must not leave stray .tmp files',
+        );
+
+        // e. 24h terminal job retention cleanup (run in isolated child process so DATA_DIR is fresh!)
+        const cleanupSb = createIsolatedAsyncSandbox('cleanup-24h');
+        const oldIso = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+        const freshIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+        const cJobsDir = path.join(cleanupSb.dataDir, 'jobs');
+        fs.mkdirSync(cJobsDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(cJobsDir, 'job_old_done.json'),
+          JSON.stringify({ jobId: 'job_old_done', status: 'completed', completedAt: oldIso }),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(cJobsDir, 'job_fresh_done.json'),
+          JSON.stringify({ jobId: 'job_fresh_done', status: 'completed', completedAt: freshIso }),
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(cJobsDir, 'job_old_active.json'),
+          JSON.stringify({ jobId: 'job_old_active', status: 'running', startedAt: oldIso, updatedAt: oldIso }),
+          'utf8',
+        );
+        const libUrl = pathToFileURL(path.join(REPO_ROOT, 'scripts', 'lib-codex-native.mjs')).href;
+        const cleanOut = JSON.parse(
+          execFileSync(
+            process.execPath,
+            ['--input-type=module', '-e', `import { cleanupExpiredTerminalJobs } from ${JSON.stringify(libUrl)}; console.log(JSON.stringify(cleanupExpiredTerminalJobs()));`],
+            { env: cleanupSb.env, encoding: 'utf8', windowsHide: true, timeout: 10000 },
+          ),
+        );
+        assert.equal(cleanOut.cleaned, 1);
+        assert.deepEqual(cleanOut.removedJobIds, ['job_old_done']);
+        assert.equal(fs.existsSync(path.join(cJobsDir, 'job_old_done.json')), false);
+        assert.equal(fs.existsSync(path.join(cJobsDir, 'job_fresh_done.json')), true);
+        assert.equal(fs.existsSync(path.join(cJobsDir, 'job_old_active.json')), true);
+
+        return `EPERM/EBUSY/EACCES retry (4 attempts), exhaust (5), ENOENT fast-fail (1), writeJsonAtomic clean, 24h retention only prunes expired terminal jobs`;
+      });
+
+      // 10.7 Two-way honest file change attribution (filesChanged vs unattributedChanges vs attribution === "snapshot")
+      await runCheck('10.Async-Attribution', 'Event file_change -> filesChanged; shell + external writes -> unattributedChanges (not in filesTouched); no events -> snapshot', async () => {
+        const sb = createIsolatedAsyncSandbox('attribution');
+        const wsAttr1 = path.join(sb.workspacesDir, 'attr-events');
+        const wsAttr2 = path.join(sb.workspacesDir, 'attr-snapshot');
+        fs.mkdirSync(wsAttr1, { recursive: true });
+        fs.mkdirSync(wsAttr2, { recursive: true });
+
+        const client = await spawnInitedMcp(sb.env);
+        const readyAttr = path.join(sb.signalsDir, 'attr.ready');
+        const relAttr = path.join(sb.signalsDir, 'attr.rel');
+
+        try {
+          // 10.7a Event-attributed write + shell command write + external mid-run write
+          const runAttr = await client.callTool('codex_run', {
+            cwd: wsAttr1,
+            sandbox: 'workspace-write',
+            title: 'attr-events-and-external',
+            waitSeconds: 0,
+            prompt: makeMockPrompt({
+              readyFile: readyAttr,
+              waitForFile: relAttr,
+              eventWrites: [
+                { path: 'attributed.js', content: 'export const a = 1;\nexport const b = 2;\n', kind: 'add' },
+              ],
+              shellWrites: [{ path: 'shell-generated.txt', content: 'written-by-shell-command\n' }],
+              finalMessage: 'ATTR_DONE',
+            }),
+          });
+          assert.equal(runAttr.data.ok, true);
+          assert.ok(await waitForCondition(() => fs.existsSync(readyAttr), 8000, 25));
+
+          // External write while Codex job is running!
+          fs.writeFileSync(path.join(wsAttr1, 'external-write.txt'), 'written-by-external-actor\n', 'utf8');
+          fs.writeFileSync(relAttr, 'go', 'utf8');
+
+          const doneAttr = await client.callTool('codex_wait', {
+            jobIds: [runAttr.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          const jobRes = doneAttr.data.jobs[0];
+          assert.equal(jobRes.status, 'completed');
+          assert.equal(jobRes.attribution, 'events+snapshot');
+          assert.deepEqual(
+            (jobRes.filesChanged || []).map((f) => f.path),
+            ['attributed.js'],
+            `Only event-attributed files should enter filesChanged: ${JSON.stringify(jobRes.filesChanged)}`,
+          );
+          assert.equal(jobRes.filesChanged[0].action, 'created');
+          assert.equal(jobRes.filesChanged[0].additions, 2);
+
+          const unattrPaths = (jobRes.unattributedChanges || []).map((f) => f.path).sort();
+          assert.deepEqual(
+            unattrPaths,
+            ['external-write.txt', 'shell-generated.txt'],
+            `Both shell & external writes must enter unattributedChanges: ${JSON.stringify(jobRes.unattributedChanges)}`,
+          );
+
+          // Verify persisted binding keeps unattributedChanges strictly OUT of filesTouched!
+          const bindingDisk = JSON.parse(
+            fs.readFileSync(path.join(sb.dataDir, 'bindings', `${jobRes.sessionId}.json`), 'utf8'),
+          );
+          assert.deepEqual(
+            (bindingDisk.filesTouched || []).map((f) => f.path),
+            ['attributed.js'],
+            `unattributedChanges MUST NOT leak into filesTouched: ${JSON.stringify(bindingDisk.filesTouched)}`,
+          );
+          assert.deepEqual(
+            (bindingDisk.turns[0].unattributedChanges || []).map((f) => f.path).sort(),
+            ['external-write.txt', 'shell-generated.txt'],
+          );
+
+          // 10.7b CLI outputs NO file_change events -> attribution === "snapshot", all changes in unattributedChanges
+          const snapOnly = await client.callTool('codex_run', {
+            cwd: wsAttr2,
+            sandbox: 'workspace-write',
+            title: 'attr-snapshot-only',
+            prompt: makeMockPrompt({
+              shellWrites: [{ path: 'legacy-cli-output.txt', content: 'no file_change event emitted\n' }],
+              finalMessage: 'SNAPSHOT_ONLY_DONE',
+            }),
+          });
+          assert.equal(snapOnly.data.ok, true);
+          assert.equal(snapOnly.data.attribution, 'snapshot');
+          assert.deepEqual(snapOnly.data.filesChanged, []);
+          assert.deepEqual(
+            (snapOnly.data.unattributedChanges || []).map((f) => f.path),
+            ['legacy-cli-output.txt'],
+          );
+          const snapBinding = JSON.parse(
+            fs.readFileSync(path.join(sb.dataDir, 'bindings', `${snapOnly.data.sessionId}.json`), 'utf8'),
+          );
+          assert.deepEqual(snapBinding.filesTouched, []);
+        } finally {
+          fs.writeFileSync(relAttr, 'cleanup', 'utf8');
+          await client.stop();
+        }
+        return `events+snapshot separated attributed.js from shell-generated.txt & external-write.txt (0 leak to filesTouched); no-event CLI -> attribution="snapshot"`;
+      });
+
+      // 10.8 Dashboard API: host-authed GET /api/state jobs + POST /api/action cancel-job + session unattributedChanges vs standalone lockdown
+      await runCheck('10.Async-Dashboard', 'Dashboard API: host-authed state.jobs, cancel-job (200/400/404/409), session unattributedChanges & standalone 403/empty jobs', async () => {
+        if (!ENABLE_LIVE) {
+          // Real end-to-end test against dashboardSrv (standalone) and hostGatedSrv (host-authed) sharing ISOLATED_DATA_DIR!
+          const dashWs = path.join(asyncRoot, 'dash-ws');
+          fs.mkdirSync(dashWs, { recursive: true });
+          const dashReady = path.join(asyncRoot, 'dash.ready');
+          const dashRel = path.join(asyncRoot, 'dash.rel');
+          const dashMcp = await spawnInitedMcp({
+            ...process.env,
+            CODEX_HUB_DATA_DIR: ISOLATED_DATA_DIR,
+            CODEX_HOME: ISOLATED_CODEX_HOME,
+            CODEX_BIN: asyncMockBin,
+          });
+          const createdJobIds = [];
+          const createdSids = [];
+
+          try {
+            const dashRun = await dashMcp.callTool('codex_run', {
+              cwd: dashWs,
+              sandbox: 'workspace-write',
+              title: 'dashboard-live-cancel-job',
+              agyConversationId: TEST_CONV_ID,
+              waitSeconds: 0,
+              prompt: makeMockPrompt({
+                readyFile: dashReady,
+                waitForFile: dashRel,
+                finalMessage: 'DASH_JOB',
+              }),
+            });
+            assert.equal(dashRun.data.ok, true);
+            const dashJobId = dashRun.data.jobId;
+            createdJobIds.push(dashJobId);
+            assert.ok(await waitForCondition(() => fs.existsSync(dashReady), 8000, 25));
+            const { pid: dashChildPid, sessionId: dashSid } = JSON.parse(fs.readFileSync(dashReady, 'utf8'));
+            createdSids.push(dashSid);
+            // Wait for pidStartTime so cross-process cancel from Dashboard server can verify it
+            await waitForCondition(() => Boolean(lib.loadJob(dashJobId)?.pidStartTime), 8000, 50);
+
+            // Standalone mode while an active job exists on disk -> jobs === [], cancel-job -> 403 ERR_HOST_AUTH_REQUIRED
+            const standState = await (
+              await fetch(`${baseUrl}/api/state?conversationId=${encodeURIComponent(TEST_CONV_ID)}`, {
+                headers: authHeaders,
+              })
+            ).json();
+            assert.equal(standState.standaloneLocked, true);
+            assert.deepEqual(standState.jobs, [], 'Unauthenticated standalone /api/state MUST hide jobs');
+
+            const standCancel = await fetch(`${baseUrl}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({ action: 'cancel-job', jobId: dashJobId }),
+            });
+            assert.equal(standCancel.status, 403);
+            assert.equal((await standCancel.json()).errorCode, 'ERR_HOST_AUTH_REQUIRED');
+            assert.ok(isProcessAlivePid(dashChildPid), 'Rejected standalone cancel-job must not kill job');
+
+            // Host-authenticated mode -> GET /api/state returns jobs with our running job!
+            const authedState = await (
+              await fetch(`${authedBaseUrl}/api/state?conversationId=${encodeURIComponent(TEST_CONV_ID)}`, {
+                headers: authedHeaders,
+              })
+            ).json();
+            assert.equal(authedState.standaloneLocked, false);
+            const foundJob = (authedState.jobs || []).find((j) => j.jobId === dashJobId);
+            assert.ok(foundJob, `Host-authed /api/state.jobs missing ${dashJobId}: ${JSON.stringify(authedState.jobs)}`);
+            assert.equal(foundJob.status, 'running');
+            assert.equal(foundJob.title, 'dashboard-live-cancel-job');
+            assert.equal(foundJob.agyConversationId, TEST_CONV_ID);
+
+            // Archiving/deleting session with active job via Dashboard API -> 409 ERR_SESSION_HAS_ACTIVE_JOB
+            const dashArchBusy = await fetch(`${authedBaseUrl}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authedHeaders },
+              body: JSON.stringify({ action: 'archive', sessionId: dashSid }),
+            });
+            assert.equal(dashArchBusy.status, 409);
+            assert.equal((await dashArchBusy.json()).errorCode, 'ERR_SESSION_HAS_ACTIVE_JOB');
+
+            // cancel-job validation error mappings: missing jobId -> 400, unknown -> 404
+            const missCancel = await fetch(`${authedBaseUrl}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authedHeaders },
+              body: JSON.stringify({ action: 'cancel-job' }),
+            });
+            assert.equal(missCancel.status, 400);
+            assert.equal((await missCancel.json()).errorCode, 'ERR_MISSING_JOB_ID');
+
+            const notFoundCancel = await fetch(`${authedBaseUrl}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authedHeaders },
+              body: JSON.stringify({ action: 'cancel-job', jobId: 'job_missing_404_test' }),
+            });
+            assert.equal(notFoundCancel.status, 404);
+            assert.equal((await notFoundCancel.json()).errorCode, 'ERR_JOB_NOT_FOUND');
+
+            // Host-authenticated cancel-job -> 200, kills child, removes from active jobs!
+            const okCancel = await fetch(`${authedBaseUrl}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authedHeaders },
+              body: JSON.stringify({ action: 'cancel-job', jobId: dashJobId, conversationId: TEST_CONV_ID }),
+            });
+            assert.equal(okCancel.status, 200);
+            const okCancelJson = await okCancel.json();
+            assert.equal(okCancelJson.ok, true);
+            assert.equal(okCancelJson.action, 'cancel-job');
+            assert.equal(okCancelJson.result?.status, 'cancelled');
+            assert.equal(
+              (okCancelJson.state?.jobs || []).some((j) => j.jobId === dashJobId),
+              false,
+              'Cancelled job should no longer appear in active Dashboard jobs list',
+            );
+            assert.ok(await waitForCondition(() => !isProcessAlivePid(dashChildPid), 5000, 30));
+
+            // Completed job -> cancel-job returns 409 ERR_JOB_ALREADY_TERMINAL, and /api/session separates unattributedChanges
+            const attrRun = await dashMcp.callTool('codex_run', {
+              cwd: dashWs,
+              sandbox: 'workspace-write',
+              title: 'dashboard-attr-session',
+              agyConversationId: TEST_CONV_ID,
+              prompt: makeMockPrompt({
+                eventWrites: [{ path: 'clean-event.js', content: 'export const ok = true;\n', kind: 'add' }],
+                shellWrites: [{ path: 'unattr-shell.txt', content: 'shell-secret\n' }],
+                finalMessage: 'DASH_ATTR_OK',
+              }),
+            });
+            assert.equal(attrRun.data.ok, true);
+            createdJobIds.push(attrRun.data.jobId);
+            createdSids.push(attrRun.data.sessionId);
+
+            const termCancel = await fetch(`${authedBaseUrl}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authedHeaders },
+              body: JSON.stringify({ action: 'cancel-job', jobId: attrRun.data.jobId }),
+            });
+            assert.equal(termCancel.status, 409);
+            assert.equal((await termCancel.json()).errorCode, 'ERR_JOB_ALREADY_TERMINAL');
+
+            const sessDetailRes = await fetch(
+              `${authedBaseUrl}/api/session?id=${encodeURIComponent(attrRun.data.sessionId)}`,
+              { headers: authedHeaders },
+            );
+            assert.equal(sessDetailRes.status, 200);
+            const sessDetail = await sessDetailRes.json();
+            assert.deepEqual((sessDetail.filesTouched || []).map((f) => f.path), ['clean-event.js']);
+            assert.deepEqual((sessDetail.unattributedChanges || []).map((f) => f.path), ['unattr-shell.txt']);
+            assert.equal(sessDetail.unattributedChangesCount, 1);
+
+            // /api/file-diff permits clean-event.js (200) and BLOCKS unattr-shell.txt (403, not in filesTouched!)
+            assert.equal(
+              (
+                await fetch(
+                  `${authedBaseUrl}/api/file-diff?sessionId=${encodeURIComponent(attrRun.data.sessionId)}&path=clean-event.js`,
+                  { headers: authedHeaders },
+                )
+              ).status,
+              200,
+            );
+            assert.equal(
+              (
+                await fetch(
+                  `${authedBaseUrl}/api/file-diff?sessionId=${encodeURIComponent(attrRun.data.sessionId)}&path=unattr-shell.txt`,
+                  { headers: authedHeaders },
+                )
+              ).status,
+              403,
+            );
+          } finally {
+            try { fs.writeFileSync(dashRel, 'cleanup', 'utf8'); } catch {}
+            await dashMcp.stop();
+            for (const jid of createdJobIds) {
+              try { fs.rmSync(path.join(ISOLATED_DATA_DIR, 'jobs', `${jid}.json`), { force: true }); } catch {}
+            }
+            for (const sid of createdSids) {
+              try { lib.deleteBindingFile(sid); } catch {}
+            }
+          }
+          return `host-authed state.jobs & cancel-job (200/400/404/409) OK, archive active -> 409, session unattributedChanges separated (file-diff 403), standalone jobs=[] & cancel-job 403`;
+        }
+
+        // In --live mode, test Dashboard jobs & cancel-job via isolated mock API server without mutating real plugin_data
+        let liveMockJobs = [
+          {
+            jobId: 'job_live_dash_1',
+            sessionId: null,
+            title: 'mock-live-job',
+            status: 'running',
+            cwd: REPO_ROOT,
+            sandbox: 'workspace-write',
+            startedAt: new Date().toISOString(),
+            elapsedMs: 1200,
+            lastEvent: 'thread.started',
+            agyConversationId: TEST_CONV_ID,
+            agyRootConversationId: TEST_CONV_ID,
+          },
+        ];
+        const mockDashApi = {
+          getActiveDashboardState: () => ({
+            currentConversationId: TEST_CONV_ID,
+            currentSessions: [],
+            agyGroups: [],
+            stats: { totalAlive: 0, runningCount: 0, currentCount: 0, agyGroupCount: 0, totalFilesTouched: 0 },
+            setupStatus: { ready: true, reasonCode: null },
+          }),
+          listDashboardJobs: () => liveMockJobs,
+          cancelCodexJob: async (jid) => {
+            if (jid !== 'job_live_dash_1') return { ok: false, errorCode: 'ERR_JOB_NOT_FOUND', error: 'not found' };
+            liveMockJobs = [];
+            return { ok: true, jobId: jid, status: 'cancelled' };
+          },
+        };
+        const liveStand = await dashMod.createDashboardServer({ port: 0, hostEnvToken: '', api: mockDashApi });
+        const liveAuthed = await dashMod.createDashboardServer({
+          port: 0,
+          hostEnvToken: 'live-dash-host-secret',
+          api: mockDashApi,
+        });
+        try {
+          const stS = await (await fetch(`${liveStand.origin}/api/state`, { headers: { 'X-Sidecar-Token': liveStand.token } })).json();
+          assert.deepEqual(stS.jobs, []);
+          const cS = await fetch(`${liveStand.origin}/api/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': liveStand.token },
+            body: JSON.stringify({ action: 'cancel-job', jobId: 'job_live_dash_1' }),
+          });
+          assert.equal(cS.status, 403);
+          assert.equal((await cS.json()).errorCode, 'ERR_HOST_AUTH_REQUIRED');
+
+          const stA = await (await fetch(`${liveAuthed.origin}/api/state`, { headers: { 'X-Sidecar-Token': liveAuthed.token } })).json();
+          assert.equal(stA.jobs.length, 1);
+          const cA = await fetch(`${liveAuthed.origin}/api/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': liveAuthed.token },
+            body: JSON.stringify({ action: 'cancel-job', jobId: 'job_live_dash_1' }),
+          });
+          assert.equal(cA.status, 200);
+          assert.deepEqual((await cA.json()).state.jobs, []);
+        } finally {
+          await liveStand.close();
+          await liveAuthed.close();
+        }
+        return `--live isolated mock Dashboard server verified state.jobs, cancel-job 200, standalone jobs=[] & 403`;
+      });
+    } finally {
+      for (const c of asyncSpawnedClients) {
+        try { await c.stop(); } catch {}
+      }
+      for (const pid of asyncSpawnedProcs) {
+        forceKillPidBestEffort(pid);
+      }
+    }
   } finally {
     for (const srv of [dashboardSrv, hostGatedSrv, revealMockSrv, onboardingMockSrv]) {
       if (srv) {

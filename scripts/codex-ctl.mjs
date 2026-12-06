@@ -2,12 +2,16 @@
 import {
   MAX_PROMPT_BYTES,
   archiveCodexSession,
+  cancelCodexJob,
   deleteCodexSession,
   dispatchCodexResume,
   dispatchCodexRun,
   getActiveDashboardState,
   getSessionDetail,
+  listActiveJobs,
+  listDashboardJobs,
   runCodexDoctor,
+  validateCancelParams,
   validateListParams,
   validateResumeParams,
   validateRunParams,
@@ -20,6 +24,8 @@ function printHelp() {
 Usage:
   node scripts/codex-ctl.mjs doctor [--json]
   node scripts/codex-ctl.mjs list [--agy-conv <id>] [--scope all|current] [--json]
+  node scripts/codex-ctl.mjs jobs [--all] [--agy-conv <id>] [--json]
+  node scripts/codex-ctl.mjs cancel <jobId> [--json]
   node scripts/codex-ctl.mjs show <sessionId> [--json]
   node scripts/codex-ctl.mjs run --cwd <dir> [--title <t>] [--sandbox read-only|workspace-write|danger-full-access] [--model <m>] [--effort low|medium|high|xhigh] [--worktree] [--agy-conv <id>] [--agy-title <t>] [--timeout <ms>] [--json] [--prompt-stdin | <prompt>]
   node scripts/codex-ctl.mjs resume <sessionId> [--model <m>] [--effort low|medium|high|xhigh] [--timeout <ms>] [--json] [--prompt-stdin | <prompt>]
@@ -36,6 +42,14 @@ const COMMAND_FLAG_SPECS = {
   list: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set(['agy-conv', 'agyConv', 'scope']),
+  },
+  jobs: {
+    bool: new Set(['all', 'json', 'help', 'h']),
+    value: new Set(['agy-conv', 'agyConv']),
+  },
+  cancel: {
+    bool: new Set(['json', 'help', 'h']),
+    value: new Set([]),
   },
   show: {
     bool: new Set(['json', 'help', 'h']),
@@ -288,6 +302,30 @@ function formatDetail(detail) {
       lines.push(`  [${f.lastAction}] ${f.path}${diffStr} (turns: ${f.turns.join(',')})`);
     }
   }
+  if (Array.isArray(detail.unattributedChanges) && detail.unattributedChanges.length > 0) {
+    lines.push(`Unattributed Changes (${detail.unattributedChanges.length}):`);
+    for (const f of detail.unattributedChanges) {
+      lines.push(`  [${f.lastAction}] ${f.path} (turns: ${(f.turns || []).join(',')})`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatJobs(jobs, includeAll = false) {
+  const label = includeAll ? 'Dashboard Jobs' : 'Active Jobs';
+  const lines = [`${label}: ${jobs.length}`];
+  if (jobs.length === 0) {
+    lines.push('  (none)');
+    return lines.join('\n');
+  }
+  for (const j of jobs) {
+    const sid = j.sessionId ? ` session=${j.sessionId}` : '';
+    const ev = j.lastEvent ? ` last=${j.lastEvent}` : '';
+    const err = j.error ? ` err=${j.error}` : '';
+    lines.push(
+      `  [${String(j.status || 'unknown').toUpperCase()}] ${j.jobId} | ${j.title || '-'} | ${j.sandbox || '-'} | ${j.elapsedMs ?? 0}ms${sid}${ev}${err}`,
+    );
+  }
   return lines.join('\n');
 }
 
@@ -334,6 +372,12 @@ async function main() {
         ...(flags.scope !== undefined ? { scope: flags.scope } : {}),
       });
       const state = getActiveDashboardState(validated.agyConversationId);
+      const jobs =
+        validated.scope === 'current'
+          ? validated.agyConversationId
+            ? listActiveJobs({ agyConversationId: validated.agyConversationId })
+            : []
+          : listActiveJobs();
       const output =
         validated.scope === 'current'
           ? {
@@ -341,12 +385,42 @@ async function main() {
               stale: state.stale,
               sqliteStatus: state.sqliteStatus,
               currentSessions: state.currentSessions,
+              jobs,
               stats: state.stats,
               codexStatus: state.codexStatus,
             }
-          : state;
+          : { ...state, jobs };
       if (asJson) console.log(JSON.stringify(output, null, 2));
       else console.log(formatList(output, validated.scope));
+      break;
+    }
+    case 'jobs': {
+      if (positional.length > 0) {
+        throw new Error(`Unexpected positional arguments for jobs: ${positional.join(' ')}`);
+      }
+      const agyConv = flags['agy-conv'] || flags.agyConv || null;
+      const includeAll = Boolean(flags.all);
+      const jobs = includeAll
+        ? listDashboardJobs({ agyConversationId: agyConv })
+        : listActiveJobs({ agyConversationId: agyConv });
+      if (asJson) console.log(JSON.stringify({ ok: true, jobs }, null, 2));
+      else console.log(formatJobs(jobs, includeAll));
+      break;
+    }
+    case 'cancel': {
+      if (positional.length !== 1) {
+        throw new Error('cancel requires exactly one <jobId>');
+      }
+      const { jobId } = validateCancelParams({ jobId: positional[0] });
+      const res = await cancelCodexJob(jobId);
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `[${res.ok ? 'CANCELLED' : 'FAILED'}] ${res.jobId} (status=${res.status || 'unknown'})${res.error ? ` — ${res.error}` : ''}`,
+        );
+      }
+      process.exit(res.ok ? 0 : 1);
       break;
     }
     case 'show': {

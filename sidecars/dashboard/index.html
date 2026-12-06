@@ -669,6 +669,267 @@
     }
 
     .summary .is-run b { color: var(--ch-ok); }
+    .summary .is-warn b { color: var(--ch-warn); }
+    .summary .is-err b { color: var(--ch-danger); }
+
+    /* 异步任务监控区（位于侧边栏会话列表顶部，按当前对话 / 全局总览作用域过滤） */
+    .jobs-sec {
+      margin: 2px 4px 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--ch-line);
+    }
+
+    .jobs-sec.is-standalone {
+      margin-bottom: 2px;
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+
+    .jobs-hdr {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ch-muted);
+    }
+
+    .jobs-hdr .i { width: 12px; height: 12px; color: var(--ch-faint); }
+
+    .jobs-hdr-meta {
+      margin-left: auto;
+      font-family: var(--font-code);
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--ch-faint);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .jobs-hdr-meta.is-warn { color: var(--ch-warn); }
+    .jobs-hdr-meta.is-err { color: var(--ch-danger); }
+
+    .jrow-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .jrow {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px 8px 11px;
+      border-radius: var(--r-md);
+      border: 1px solid var(--ch-line);
+      background: var(--ch-surface);
+      min-width: 0;
+      overflow: hidden;
+    }
+
+    .jrow::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 2.5px;
+      background: var(--job-c, var(--ch-faint));
+    }
+
+    .jrow.is-starting { --job-c: var(--ch-accent); }
+    .jrow.is-running { --job-c: var(--ch-ok); }
+
+    .jrow.is-orphaned {
+      --job-c: var(--ch-warn);
+      border-color: color-mix(in srgb, var(--ch-warn) 32%, var(--ch-line));
+      background: color-mix(in srgb, var(--ch-warn) 4%, var(--ch-surface));
+    }
+
+    .jrow.is-lost,
+    .jrow.is-failed {
+      --job-c: var(--ch-danger);
+      border-color: color-mix(in srgb, var(--ch-danger) 30%, var(--ch-line));
+      background: color-mix(in srgb, var(--ch-danger) 3.5%, var(--ch-surface));
+    }
+
+    .jrow-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .jbadge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 19px;
+      padding: 0 6px;
+      border-radius: var(--r-xs);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1;
+      white-space: nowrap;
+      flex: none;
+    }
+
+    .jbadge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex: none;
+      background: currentColor;
+    }
+
+    .jbadge .i { width: 11px; height: 11px; }
+
+    .jbadge.is-starting {
+      color: var(--ch-accent);
+      background: var(--ch-accent-soft);
+    }
+
+    .jbadge.is-running {
+      color: var(--ch-ok);
+      background: color-mix(in srgb, var(--ch-ok) 13%, transparent);
+    }
+
+    .jbadge.is-orphaned {
+      color: var(--ch-warn);
+      background: color-mix(in srgb, var(--ch-warn) 15%, transparent);
+    }
+
+    .jbadge.is-lost,
+    .jbadge.is-failed {
+      color: var(--ch-danger);
+      background: color-mix(in srgb, var(--ch-danger) 13%, transparent);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .jbadge.is-running .jbadge-dot { animation: ch-pulse 1.8s ease-out infinite; }
+      .jbadge.is-starting .jbadge-dot { animation: ch-pulse-accent 1.8s ease-out infinite; }
+    }
+
+    @keyframes ch-pulse-accent {
+      0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ch-accent) 55%, transparent); }
+      70%, 100% { box-shadow: 0 0 0 5px transparent; }
+    }
+
+    .jrow-elapsed {
+      font-family: var(--font-code);
+      font-size: 11px;
+      color: var(--ch-muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .jrow-cancel {
+      margin-left: auto;
+      height: 20px;
+      padding: 0 6px;
+      font-size: 11px;
+      gap: 3px;
+      flex: none;
+    }
+
+    .jrow-cancel .i { width: 11px; height: 11px; }
+
+    .jrow-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      line-height: 1.4;
+      color: var(--ch-fg);
+      text-align: left;
+      overflow-wrap: anywhere;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    button.jrow-title:hover { color: var(--ch-accent); }
+
+    .jrow-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 7px;
+      min-width: 0;
+      font-size: 11px;
+      color: var(--ch-muted);
+    }
+
+    .jtag {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: var(--r-xs);
+      font-family: var(--font-code);
+      font-size: 10px;
+      font-weight: 500;
+      background: var(--ch-hover);
+      color: var(--ch-fg-2);
+      white-space: nowrap;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .jtag .i { width: 10px; height: 10px; }
+
+    .jtag.is-worktree {
+      color: var(--ch-violet);
+      background: color-mix(in srgb, var(--ch-violet) 12%, transparent);
+    }
+
+    .jtag.is-danger {
+      color: var(--ch-danger);
+      background: color-mix(in srgb, var(--ch-danger) 11%, transparent);
+    }
+
+    .jtag.is-pending {
+      color: var(--ch-faint);
+      font-family: var(--font-ui);
+    }
+
+    .jrow-event {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      padding: 3px 6px;
+      border-radius: var(--r-xs);
+      background: var(--ch-well);
+      font-family: var(--font-code);
+      font-size: 10.5px;
+      color: var(--ch-muted);
+    }
+
+    .jrow-event .i { width: 11px; height: 11px; color: var(--ch-faint); }
+
+    .jrow-event > span {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .jrow-note {
+      display: flex;
+      align-items: flex-start;
+      gap: 5px;
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--ch-warn);
+      overflow-wrap: anywhere;
+    }
+
+    .jrow-note .i { width: 12px; height: 12px; margin-top: 2px; }
+    .jrow-note.is-err { color: var(--ch-danger); }
 
     .group + .group { margin-top: 8px; }
 
@@ -1071,6 +1332,16 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .subtab-count.is-unattr {
+      padding: 0 5px;
+      border-radius: var(--r-xs);
+      font-size: 10px;
+      font-weight: 500;
+      line-height: 16px;
+      color: var(--ch-warn);
+      background: color-mix(in srgb, var(--ch-warn) 13%, transparent);
+    }
+
     .dbody { padding: 16px 14px 28px; }
 
     /* ========================================================================
@@ -1416,6 +1687,48 @@
       white-space: nowrap;
     }
 
+    .turn-files-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .turn-files-label {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--ch-faint);
+    }
+
+    .turn-files-label .i { width: 12px; height: 12px; }
+    .turn-files-label.is-unattr { color: var(--ch-warn); }
+
+    .turn-attr-badge {
+      padding: 0 5px;
+      border-radius: var(--r-xs);
+      font-family: var(--font-code);
+      font-size: 10px;
+      line-height: 16px;
+      color: var(--ch-warn);
+      background: color-mix(in srgb, var(--ch-warn) 13%, transparent);
+    }
+
+    .fchip.is-unattr {
+      box-shadow: none;
+      border: 1px dashed color-mix(in srgb, var(--ch-warn) 42%, var(--ch-line-strong));
+      background: color-mix(in srgb, var(--ch-warn) 5%, transparent);
+      color: var(--ch-muted);
+    }
+
+    .fchip.is-unattr:hover {
+      background: color-mix(in srgb, var(--ch-warn) 11%, transparent);
+      color: var(--ch-fg);
+    }
+
     /* A / M / D 状态字母（与 VS Code 源代码管理的语义一致） */
     .fst {
       flex: none;
@@ -1608,6 +1921,74 @@
     }
 
     .drawer-msg.is-err { color: var(--ch-danger); }
+
+    /* 未归属改动区块（与 filesTouched 明确分离） */
+    .fsec + .fsec { margin-top: 16px; }
+
+    .fsec-hdr {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ch-fg-2);
+    }
+
+    .fsec-hdr .i { width: 13px; height: 13px; color: var(--ch-muted); }
+    .fsec-hdr.is-unattr { color: var(--ch-warn); }
+    .fsec-hdr.is-unattr .i { color: var(--ch-warn); }
+
+    .fsec-count {
+      font-family: var(--font-code);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--ch-faint);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .fsec-empty {
+      padding: 12px;
+      border: 1px dashed var(--ch-line-strong);
+      border-radius: var(--r-md);
+      font-size: 12px;
+      color: var(--ch-muted);
+    }
+
+    .unattr-note {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      margin-bottom: 8px;
+      padding: 8px 10px;
+      border-radius: var(--r-md);
+      border: 1px solid color-mix(in srgb, var(--ch-warn) 26%, transparent);
+      background: color-mix(in srgb, var(--ch-warn) 7%, var(--ch-bg));
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ch-fg-2);
+    }
+
+    .unattr-note .i { width: 13px; height: 13px; color: var(--ch-warn); margin-top: 2px; }
+
+    .unattr-list {
+      border: 1px dashed color-mix(in srgb, var(--ch-warn) 36%, var(--ch-line-strong));
+      border-radius: var(--r-lg);
+      background: var(--ch-well);
+      overflow: hidden;
+    }
+
+    .unattr-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 34px;
+      padding: 4px 8px 4px 11px;
+      min-width: 0;
+    }
+
+    .unattr-row + .unattr-row { border-top: 1px solid var(--ch-line); }
+    .unattr-row .fst { width: 12px; }
 
     /* ========================================================================
        陈旧数据提示条与轻提示
@@ -2043,6 +2424,7 @@
         pendingDeleteId: '',
         deleteConfirmTimer: null,
         actionBusy: false,
+        cancellingJobIds: new Set(),
         onboardingKey: '',          // 'hidden' | 'CODEX_CLI_MISSING' | 'CODEX_AUTH_REQUIRED'
         onboardingBusy: false,
         oauthUrl: '',
@@ -2644,6 +3026,74 @@
         'danger-full-access': '完全访问',
       };
 
+      var JOB_STATUS_META = {
+        starting: { cls: 'is-starting', label: '启动中', tip: '已通过准入并占槽，正在启动 Codex CLI' },
+        running: { cls: 'is-running', label: '运行中', tip: 'Codex 后台任务正在执行' },
+        orphaned: { cls: 'is-orphaned', label: '孤儿进程', tip: '启动该任务的 MCP 进程已退出，子进程可能仍在运行并保留写锁' },
+        lost: { cls: 'is-lost', label: '已失联', tip: '启动进程已退出，且已确认子进程不存在' },
+        failed: { cls: 'is-failed', label: '已失败', tip: '任务启动或执行失败' },
+      };
+
+      function formatFileAction(raw) {
+        var act = String(raw || 'modified').toLowerCase();
+        if (act === 'created' || act === 'add' || act === 'added') {
+          return { cls: 'is-created', letter: 'A', label: '新增' };
+        }
+        if (act === 'deleted' || act === 'delete' || act === 'removed') {
+          return { cls: 'is-deleted', letter: 'D', label: '删除' };
+        }
+        return { cls: 'is-modified', letter: 'M', label: '修改' };
+      }
+
+      function isJobCancellable(status) {
+        return status === 'starting' || status === 'running' || status === 'orphaned';
+      }
+
+      function normalizeJob(raw) {
+        if (!raw || typeof raw !== 'object') return null;
+        var jobId = String(raw.jobId || '').trim();
+        if (!jobId) return null;
+        var status = String(raw.status || '').trim().toLowerCase();
+        if (
+          status !== 'starting' &&
+          status !== 'running' &&
+          status !== 'orphaned' &&
+          status !== 'lost' &&
+          status !== 'failed'
+        ) {
+          return null;
+        }
+        var convId = String(raw.agyConversationId || '').trim();
+        var rootId = String(raw.agyRootConversationId || convId || '').trim();
+        var elapsedNum = toFiniteNum(raw.elapsedMs);
+        if (elapsedNum == null && raw.startedAt) {
+          var startMs = parseTimestampMs(raw.startedAt);
+          if (startMs > 0) elapsedNum = Math.max(0, Date.now() - startMs);
+        }
+        return {
+          jobId: jobId,
+          sessionId: typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null,
+          title: String(raw.title || shortId(jobId)).trim(),
+          status: status,
+          mode: String(raw.mode || 'run').trim(),
+          cwd: String(raw.cwd || ''),
+          worktreeRoot: typeof raw.worktreeRoot === 'string' && raw.worktreeRoot.trim() ? raw.worktreeRoot.trim() : null,
+          worktree: Boolean(raw.worktree),
+          sandbox: String(raw.sandbox || 'workspace-write').trim(),
+          startedAt: raw.startedAt || '',
+          updatedAt: raw.updatedAt || '',
+          elapsedMs: elapsedNum != null ? Math.max(0, elapsedNum) : 0,
+          lastEvent: typeof raw.lastEvent === 'string' && raw.lastEvent.trim() ? raw.lastEvent.trim() : '',
+          agyConversationId: convId,
+          agyRootConversationId: rootId,
+          agyConversationTitle: String(raw.agyConversationTitle || '').trim(),
+          agyCallerKind: String(raw.agyCallerKind || '').trim(),
+          agyCallerRole: String(raw.agyCallerRole || '').trim(),
+          error: typeof raw.error === 'string' && raw.error.trim() ? raw.error.trim() : '',
+          errorCode: typeof raw.errorCode === 'string' && raw.errorCode.trim() ? raw.errorCode.trim() : '',
+        };
+      }
+
       function normalizeSession(raw) {
         if (!raw || typeof raw !== 'object') return null;
         var sessionId = String(raw.sessionId || raw.id || '').trim();
@@ -2959,6 +3409,9 @@
         var sFiles = toFiniteNum(summary.filesTouchedCount);
         var dFiles = Array.isArray(detail.filesTouched) ? detail.filesTouched.length : toFiniteNum(detail.filesTouchedCount);
         if (sFiles != null && dFiles != null && sFiles !== dFiles) return true;
+        var sUnattr = toFiniteNum(summary.unattributedChangesCount);
+        var dUnattr = Array.isArray(detail.unattributedChanges) ? detail.unattributedChanges.length : toFiniteNum(detail.unattributedChangesCount);
+        if (sUnattr != null && dUnattr != null && sUnattr !== dUnattr) return true;
         return false;
       }
 
@@ -3108,6 +3561,111 @@
         return '<div role="status" aria-label="正在同步"><span class="sr-only">正在同步…</span>' + out + '</div>';
       }
 
+      function renderJobRowHtml(job, scope) {
+        var meta = JOB_STATUS_META[job.status] || { cls: 'is-failed', label: job.status, tip: job.status };
+        var cancellable = isJobCancellable(job.status);
+        var isCancelling = app.cancellingJobIds.has(job.jobId);
+        var canOpenSession = Boolean(job.sessionId && isSessionAliveInState(app.state, job.sessionId));
+        var elapsedLabel = formatDuration(job.elapsedMs);
+        var badgeIcon =
+          job.status === 'orphaned' || job.status === 'lost' || job.status === 'failed'
+            ? icon('alert')
+            : '<span class="jbadge-dot" aria-hidden="true"></span>';
+
+        var titleHtml = canOpenSession
+          ? '<button type="button" class="jrow-title" data-select-session="' + escAttr(job.sessionId) + '" data-focus-key="job:' + escAttr(job.jobId) + '" title="' + escAttr('查看关联会话：' + job.title) + '">' + escHtml(job.title) + '</button>'
+          : '<span class="jrow-title" title="' + escAttr(job.title) + '">' + escHtml(job.title) + '</span>';
+
+        var cancelBtnHtml = cancellable
+          ? '<button type="button" class="btn btn-sm btn-danger jrow-cancel" data-cancel-job="' + escAttr(job.jobId) + '" data-focus-key="cancel-job:' + escAttr(job.jobId) + '"' + (isCancelling ? ' disabled' : '') + ' title="取消该任务并释放执行槽与写锁">' + icon('x') + (isCancelling ? '取消中…' : '取消') + '</button>'
+          : '';
+
+        var tags = [];
+        var hasDistinctWorktree = Boolean(
+          job.worktree || (job.worktreeRoot && job.cwd && job.worktreeRoot !== job.cwd)
+        );
+        if (hasDistinctWorktree) {
+          var wtTip = job.worktreeRoot ? ('独立工作树: ' + job.worktreeRoot) : '独立 Git Worktree';
+          tags.push('<span class="jtag is-worktree" title="' + escAttr(wtTip) + '">' + icon('git-branch') + 'worktree</span>');
+        }
+        if (job.sandbox) {
+          tags.push(
+            '<span class="jtag' + (job.sandbox === 'danger-full-access' ? ' is-danger' : '') + '" title="' + escAttr('沙箱模式: ' + job.sandbox) + '">' +
+              escHtml(SANDBOX_SHORT[job.sandbox] || job.sandbox) +
+            '</span>'
+          );
+        }
+        if (!job.sessionId) {
+          tags.push('<span class="jtag is-pending" title="尚未收到 thread.started 事件">等待会话 ID</span>');
+        }
+        var dirPath = job.worktreeRoot || job.cwd;
+        if (dirPath) {
+          var dirTip = job.worktreeRoot && job.cwd && job.worktreeRoot !== job.cwd
+            ? '工作树: ' + job.worktreeRoot + '\n原目录: ' + job.cwd
+            : dirPath;
+          tags.push('<span class="path" title="' + escAttr(dirTip) + '">' + icon('folder') + '<span>' + escHtml(pathBaseName(dirPath)) + '</span></span>');
+        }
+        if (scope === 'overview' && job.agyConversationTitle) {
+          tags.push('<span class="jtag" title="' + escAttr('所属对话: ' + job.agyConversationTitle) + '">' + escHtml(job.agyConversationTitle) + '</span>');
+        }
+
+        var eventHtml = job.lastEvent
+          ? '<div class="jrow-event" title="' + escAttr('最近事件: ' + job.lastEvent) + '">' + icon('terminal') + '<span>' + escHtml(job.lastEvent) + '</span></div>'
+          : '';
+
+        var noteHtml = '';
+        if (job.status === 'orphaned') {
+          noteHtml = '<div class="jrow-note" title="启动进程已退出，子进程仍可能运行并占用写锁">' + icon('alert') + '<span>MCP 启动进程已退出，子进程仍在运行（保留写锁，可点击取消终止）</span></div>';
+        } else if (job.status === 'lost' || job.status === 'failed') {
+          var errText = job.error || (job.status === 'lost' ? '启动进程已退出，子进程已结束' : '任务执行失败');
+          noteHtml = '<div class="jrow-note is-err" title="' + escAttr(errText) + '">' + icon('alert') + '<span>' + escHtml(errText) + '</span></div>';
+        }
+
+        return (
+          '<article class="jrow ' + meta.cls + '" data-job-id="' + escAttr(job.jobId) + '">' +
+            '<div class="jrow-top">' +
+              '<span class="jbadge ' + meta.cls + '" title="' + escAttr(meta.tip) + '">' + badgeIcon + escHtml(meta.label) + '</span>' +
+              (elapsedLabel ? '<span class="jrow-elapsed" title="已耗时">' + escHtml(elapsedLabel) + '</span>' : '') +
+              cancelBtnHtml +
+            '</div>' +
+            titleHtml +
+            (tags.length ? '<div class="jrow-meta">' + tags.join('') + '</div>' : '') +
+            eventHtml +
+            noteHtml +
+          '</article>'
+        );
+      }
+
+      function renderJobsSectionHtml(jobs, scope, hasSessionsBelow) {
+        if (!Array.isArray(jobs) || jobs.length === 0) return '';
+        var activeCnt = 0;
+        var orphanCnt = 0;
+        var errCnt = 0;
+        for (var i = 0; i < jobs.length; i++) {
+          var st = jobs[i].status;
+          if (st === 'starting' || st === 'running') activeCnt++;
+          else if (st === 'orphaned') orphanCnt++;
+          else if (st === 'lost' || st === 'failed') errCnt++;
+        }
+        var metaParts = [];
+        if (activeCnt > 0) metaParts.push(activeCnt + ' 运行中');
+        if (orphanCnt > 0) metaParts.push(orphanCnt + ' 孤儿');
+        if (errCnt > 0) metaParts.push(errCnt + ' 异常');
+        var metaCls = errCnt > 0 ? ' is-err' : (orphanCnt > 0 ? ' is-warn' : '');
+        return (
+          '<section class="jobs-sec' + (hasSessionsBelow ? '' : ' is-standalone') + '" aria-label="异步任务监控">' +
+            '<header class="jobs-hdr">' +
+              icon('cpu') +
+              '<span>异步任务</span>' +
+              '<span class="jobs-hdr-meta' + metaCls + '">' + escHtml(metaParts.join(' · ') || (jobs.length + ' 个')) + '</span>' +
+            '</header>' +
+            '<div class="jrow-list">' +
+              jobs.map(function (j) { return renderJobRowHtml(j, scope); }).join('') +
+            '</div>' +
+          '</section>'
+        );
+      }
+
       function renderPrimaryLists() {
         var state = app.state;
         if (!state) {
@@ -3122,6 +3680,13 @@
         var nonEmptyGroups = rawGroups.filter(function (g) {
           return g && Array.isArray(g.sessions) && g.sessions.length > 0;
         });
+
+        var allJobs = Array.isArray(state.jobs) ? state.jobs.map(normalizeJob).filter(Boolean) : [];
+        var currentJobs = app.conversationId
+          ? allJobs.filter(function (j) {
+              return j.agyRootConversationId === app.conversationId || j.agyConversationId === app.conversationId;
+            })
+          : [];
 
         var totalAlive =
           state.stats && Number.isFinite(Number(state.stats.totalAlive))
@@ -3147,7 +3712,8 @@
         }
 
         // Panel 1: Current Conversation
-        if (currentSessions.length === 0) {
+        var currentJobsHtml = renderJobsSectionHtml(currentJobs, 'current', currentSessions.length > 0);
+        if (currentSessions.length === 0 && currentJobs.length === 0) {
           var jumpHtml = totalAlive > 0
             ? '<button type="button" class="btn" data-switch-tab="overview">' + icon('layers') + '查看全局总览 · ' + totalAlive + '</button>'
             : '';
@@ -3156,14 +3722,15 @@
             : '未检测到当前对话上下文。可以在「全局总览」查看本机全部活跃 Codex 会话。';
           elPanelCurrent.innerHTML = renderEmptyHtml('inbox', '当前对话暂无活跃会话', escHtml(desc), jumpHtml);
         } else {
-          elPanelCurrent.innerHTML =
-            '<div class="srow-list">' +
-              currentSessions.map(renderSessionRowHtml).join('') +
-            '</div>';
+          var currSessionsHtml = currentSessions.length > 0
+            ? '<div class="srow-list">' + currentSessions.map(renderSessionRowHtml).join('') + '</div>'
+            : '';
+          elPanelCurrent.innerHTML = currentJobsHtml + currSessionsHtml;
         }
 
-        // Panel 2: Global Overview (strictly AGY conversations with >= 1 alive session)
-        if (nonEmptyGroups.length === 0) {
+        // Panel 2: Global Overview (strictly AGY conversations with >= 1 alive session + async jobs)
+        var overviewJobsHtml = renderJobsSectionHtml(allJobs, 'overview', nonEmptyGroups.length > 0);
+        if (nonEmptyGroups.length === 0 && allJobs.length === 0) {
           elPanelOverview.innerHTML = renderEmptyHtml(
             'layers',
             '暂无活跃 Codex 会话',
@@ -3176,11 +3743,16 @@
           var totalFiles = state.stats && Number.isFinite(Number(state.stats.totalFilesTouched))
             ? Number(state.stats.totalFilesTouched)
             : 0;
+          var activeJobCnt = allJobs.filter(function (j) { return j.status === 'starting' || j.status === 'running'; }).length;
+          var orphanJobCnt = allJobs.filter(function (j) { return j.status === 'orphaned'; }).length;
+          var errJobCnt = allJobs.filter(function (j) { return j.status === 'lost' || j.status === 'failed'; }).length;
 
           var summaryHtml =
             '<div class="summary">' +
               '<span><b>' + totalAlive + '</b>活跃会话</span>' +
-              (runningCount > 0 ? '<span class="is-run"><b>' + runningCount + '</b>运行中</span>' : '') +
+              (runningCount > 0 || activeJobCnt > 0 ? '<span class="is-run"><b>' + Math.max(runningCount, activeJobCnt) + '</b>运行中</span>' : '') +
+              (orphanJobCnt > 0 ? '<span class="is-warn"><b>' + orphanJobCnt + '</b>孤儿任务</span>' : '') +
+              (errJobCnt > 0 ? '<span class="is-err"><b>' + errJobCnt + '</b>异常任务</span>' : '') +
               '<span><b>' + nonEmptyGroups.length + '</b>个对话</span>' +
               (totalFiles > 0 ? '<span><b>' + totalFiles + '</b>产出文件</span>' : '') +
             '</div>';
@@ -3207,7 +3779,7 @@
             );
           }).join('');
 
-          elPanelOverview.innerHTML = summaryHtml + groupsHtml;
+          elPanelOverview.innerHTML = summaryHtml + overviewJobsHtml + groupsHtml;
         }
       }
 
@@ -3266,22 +3838,50 @@
 
         var filesHtml = '';
         var changed = Array.isArray(turn.filesChanged) ? turn.filesChanged : [];
+        var unattr = Array.isArray(turn.unattributedChanges) ? turn.unattributedChanges : [];
         if (changed.length > 0) {
-          filesHtml =
-            '<div class="fchips">' +
-              changed.map(function (f) {
-                var p = typeof f === 'string' ? f : String(f.path || '');
-                if (!p) return '';
-                var act = typeof f === 'object' ? String(f.action || f.lastAction || 'modified') : 'modified';
-                var letter = act === 'created' ? 'A' : act === 'deleted' ? 'D' : 'M';
-                var cls = act === 'created' ? 'is-created' : act === 'deleted' ? 'is-deleted' : 'is-modified';
-                return (
-                  '<button type="button" class="fchip" data-jump-file="' + escAttr(p) + '" title="' + escAttr('查看 Diff：' + p) + '">' +
-                    '<span class="fst ' + cls + '">' + letter + '</span>' +
-                    '<span>' + escHtml(p) + '</span>' +
-                  '</button>'
-                );
-              }).join('') +
+          filesHtml +=
+            '<div class="turn-files-group">' +
+              (unattr.length > 0 ? '<div class="turn-files-label">' + icon('file') + '<span>归属改动（filesChanged）</span></div>' : '') +
+              '<div class="fchips">' +
+                changed.map(function (f) {
+                  var p = typeof f === 'string' ? f : String(f.path || '');
+                  if (!p) return '';
+                  var fm = formatFileAction(typeof f === 'object' ? (f.action || f.lastAction) : 'modified');
+                  return (
+                    '<button type="button" class="fchip" data-jump-file="' + escAttr(p) + '" title="' + escAttr('查看 Diff：' + p) + '">' +
+                      '<span class="fst ' + fm.cls + '">' + fm.letter + '</span>' +
+                      '<span>' + escHtml(p) + '</span>' +
+                    '</button>'
+                  );
+                }).join('') +
+              '</div>' +
+            '</div>';
+        }
+        if (unattr.length > 0) {
+          var snapOnlyBadge = turn.attribution === 'snapshot'
+            ? '<span class="turn-attr-badge" title="本次 CLI 未输出文件改动事件，全部变化由工作区快照发现">仅快照</span>'
+            : '';
+          filesHtml +=
+            '<div class="turn-files-group">' +
+              '<div class="turn-files-label is-unattr" title="仅由快照发现、来源未确认（可能来自 shell 命令或外部修改），不计入产出文件">' +
+                icon('alert') +
+                '<span>工作区未归属变动 · 仅由快照发现、来源未确认（可能来自 shell 命令或外部修改）</span>' +
+                snapOnlyBadge +
+              '</div>' +
+              '<div class="fchips">' +
+                unattr.map(function (f) {
+                  var p = typeof f === 'string' ? f : String(f.path || '');
+                  if (!p) return '';
+                  var fm = formatFileAction(typeof f === 'object' ? (f.action || f.lastAction) : 'modified');
+                  return (
+                    '<button type="button" class="fchip is-unattr" data-jump-unattr="' + escAttr(p) + '" title="' + escAttr('工作区未归属变动（仅由快照发现，来源未确认）：' + p) + '">' +
+                      '<span class="fst ' + fm.cls + '">' + fm.letter + '</span>' +
+                      '<span>' + escHtml(p) + '</span>' +
+                    '</button>'
+                  );
+                }).join('') +
+              '</div>' +
             '</div>';
         }
 
@@ -3442,50 +4042,99 @@
         );
       }
 
-      function renderFilesListHtml(detail) {
-        var files = Array.isArray(detail.filesTouched) ? detail.filesTouched : [];
-        if (files.length === 0) {
-          return renderEmptyHtml('file', '暂无产出文件', 'Codex 在工作区新建、修改或删除文件后，变更快照会出现在这里。');
-        }
+      function renderUnattributedChangesHtml(unattr) {
+        if (!Array.isArray(unattr) || unattr.length === 0) return '';
         return (
-          '<div class="flist">' +
-            files.map(function (f) {
-              var relPath = String(f.path || '');
-              var act = String(f.lastAction || f.action || 'modified').toLowerCase();
-              var actCls = act === 'created' ? 'is-created' : act === 'deleted' ? 'is-deleted' : 'is-modified';
-              var actLetter = act === 'created' ? 'A' : act === 'deleted' ? 'D' : 'M';
-              var actTitle = act === 'created' ? '新增' : act === 'deleted' ? '删除' : '修改';
-              var turnsArr = Array.isArray(f.turns) ? f.turns : [];
-              var turnsLabel = turnsArr.length > 0 ? turnsArr.map(function (t) { return 'T' + t; }).join(' ') : '';
-              var isOpen = app.expandedFiles.has(relPath);
-              var parts = splitRelPath(relPath);
-
-              var numsHtml = '';
-              var addNum = toFiniteNum(f.additions);
-              var delNum = toFiniteNum(f.deletions);
-              if (addNum != null) numsHtml += '<span class="add">+' + addNum + '</span>';
-              if (delNum != null) numsHtml += '<span class="del">-' + delNum + '</span>';
-
-              return (
-                '<details class="file-drawer" data-file-path="' + escAttr(relPath) + '"' + (isOpen ? ' open' : '') + '>' +
-                  '<summary>' +
-                    icon('chevron-right', 'frow-chev') +
-                    '<span class="fst ' + actCls + '" title="' + actTitle + '">' + actLetter + '</span>' +
+          '<section id="unattributed-changes-section" class="fsec" aria-label="工作区未归属变动">' +
+            '<header class="fsec-hdr is-unattr">' +
+              icon('alert') +
+              '<span>工作区未归属变动</span>' +
+              '<span class="fsec-count">' + unattr.length + '</span>' +
+            '</header>' +
+            '<div class="unattr-note">' +
+              icon('alert') +
+              '<span>仅由快照发现、来源未确认（可能来自 shell 命令或外部修改），未自动并入本会话产出文件（<code>filesTouched</code>）。需要单任务完全干净的 diff 时，请使用 <code>worktree: true</code>。</span>' +
+            '</div>' +
+            '<div class="unattr-list">' +
+              unattr.map(function (f) {
+                var relPath = String((f && f.path) || '');
+                if (!relPath) return '';
+                var fm = formatFileAction(f.lastAction || f.action);
+                var turnsArr = Array.isArray(f.turns) ? f.turns : [];
+                var turnsLabel = turnsArr.length > 0 ? turnsArr.map(function (t) { return 'T' + t; }).join(' ') : '';
+                var parts = splitRelPath(relPath);
+                return (
+                  '<div class="unattr-row" data-unattr-path="' + escAttr(relPath) + '">' +
+                    '<span class="fst ' + fm.cls + '" title="' + escAttr(fm.label + '（未归属）') + '">' + fm.letter + '</span>' +
                     '<span class="fname" title="' + escAttr(relPath) + '">' +
                       '<span class="fbase">' + escHtml(parts.base) + '</span>' +
                       (parts.dir ? '<span class="fdir">' + escHtml(parts.dir) + '</span>' : '') +
                     '</span>' +
-                    (numsHtml ? '<span class="fnums">' + numsHtml + '</span>' : '') +
-                    (turnsLabel ? '<span class="fturns" title="涉及轮次">' + escHtml(turnsLabel) + '</span>' : '') +
-                  '</summary>' +
-                  '<div class="drawer-body" data-drawer-body="' + escAttr(relPath) + '">' +
-                    (isOpen ? renderFileDrawerInnerHtml(detail.sessionId, relPath) : '') +
-                  '</div>' +
-                '</details>'
-              );
-            }).join('') +
-          '</div>'
+                    (turnsLabel ? '<span class="fturns" title="发现于轮次">' + escHtml(turnsLabel) + '</span>' : '') +
+                    '<button type="button" class="icon-btn" data-copy-path="' + escAttr(relPath) + '" title="复制文件路径" aria-label="复制文件路径">' + icon('copy') + '</button>' +
+                  '</div>'
+                );
+              }).join('') +
+            '</div>' +
+          '</section>'
         );
+      }
+
+      function renderFilesListHtml(detail) {
+        var files = Array.isArray(detail.filesTouched) ? detail.filesTouched : [];
+        var unattr = Array.isArray(detail.unattributedChanges) ? detail.unattributedChanges : [];
+        if (files.length === 0 && unattr.length === 0) {
+          return renderEmptyHtml('file', '暂无产出文件', 'Codex 在工作区新建、修改或删除文件后，变更快照会出现在这里。');
+        }
+        var touchedListHtml = files.length > 0
+          ? '<div class="flist">' +
+              files.map(function (f) {
+                var relPath = String(f.path || '');
+                var fm = formatFileAction(f.lastAction || f.action);
+                var turnsArr = Array.isArray(f.turns) ? f.turns : [];
+                var turnsLabel = turnsArr.length > 0 ? turnsArr.map(function (t) { return 'T' + t; }).join(' ') : '';
+                var isOpen = app.expandedFiles.has(relPath);
+                var parts = splitRelPath(relPath);
+
+                var numsHtml = '';
+                var addNum = toFiniteNum(f.additions);
+                var delNum = toFiniteNum(f.deletions);
+                if (addNum != null) numsHtml += '<span class="add">+' + addNum + '</span>';
+                if (delNum != null) numsHtml += '<span class="del">-' + delNum + '</span>';
+
+                return (
+                  '<details class="file-drawer" data-file-path="' + escAttr(relPath) + '"' + (isOpen ? ' open' : '') + '>' +
+                    '<summary>' +
+                      icon('chevron-right', 'frow-chev') +
+                      '<span class="fst ' + fm.cls + '" title="' + escAttr(fm.label) + '">' + fm.letter + '</span>' +
+                      '<span class="fname" title="' + escAttr(relPath) + '">' +
+                        '<span class="fbase">' + escHtml(parts.base) + '</span>' +
+                        (parts.dir ? '<span class="fdir">' + escHtml(parts.dir) + '</span>' : '') +
+                      '</span>' +
+                      (numsHtml ? '<span class="fnums">' + numsHtml + '</span>' : '') +
+                      (turnsLabel ? '<span class="fturns" title="涉及轮次">' + escHtml(turnsLabel) + '</span>' : '') +
+                    '</summary>' +
+                    '<div class="drawer-body" data-drawer-body="' + escAttr(relPath) + '">' +
+                      (isOpen ? renderFileDrawerInnerHtml(detail.sessionId, relPath) : '') +
+                    '</div>' +
+                  '</details>'
+                );
+              }).join('') +
+            '</div>'
+          : '<div class="fsec-empty">本会话尚无归属于 Codex 文件改动事件的产出文件。</div>';
+
+        var touchedSectionHtml = unattr.length > 0
+          ? '<section class="fsec" aria-label="Codex 产出文件">' +
+              '<header class="fsec-hdr">' +
+                icon('file') +
+                '<span>Codex 产出文件</span>' +
+                '<span class="fsec-count">' + files.length + '</span>' +
+              '</header>' +
+              touchedListHtml +
+            '</section>'
+          : touchedListHtml;
+
+        return touchedSectionHtml + renderUnattributedChangesHtml(unattr);
       }
 
       function renderDetailNavHtml(sessionId, copyable) {
@@ -3673,6 +4322,7 @@
         var norm = normalizeSession(d);
         var turns = Array.isArray(d.turns) ? d.turns : [];
         var files = Array.isArray(d.filesTouched) ? d.filesTouched : [];
+        var unattrFiles = Array.isArray(d.unattributedChanges) ? d.unattributedChanges : [];
         var isConfirmingDelete = app.pendingDeleteId === d.sessionId;
 
         var metaItems = [];
@@ -3770,6 +4420,7 @@
               '<button type="button" role="tab" id="subtab-files" class="subtab" data-subtab="files" aria-selected="' + (!isTurns ? 'true' : 'false') + '" tabindex="' + (!isTurns ? '0' : '-1') + '">' +
                 '<span>产出文件</span>' +
                 '<span class="subtab-count">' + files.length + '</span>' +
+                (unattrFiles.length > 0 ? '<span class="subtab-count is-unattr" title="工作区未归属变动（不计入产出文件）">+' + unattrFiles.length + ' 未归属</span>' : '') +
               '</button>' +
             '</div>' +
             '<div class="dbody">' +
@@ -3954,6 +4605,7 @@
               staleReason: nextState.staleReason || nextState.warning || (nextState.codexStatus && nextState.codexStatus.sqliteError) || '',
               sqliteStatus: nextState.sqliteStatus || (nextState.codexStatus && nextState.codexStatus.sqliteStatus) || 'unavailable',
               codexStatus: nextState.codexStatus || app.state.codexStatus,
+              jobs: Array.isArray(nextState.jobs) ? nextState.jobs : (app.state.jobs || []),
             });
           }
         }
@@ -3975,7 +4627,9 @@
           var focusKey = captureFocusKey();
           renderPrimaryLists();
           elListScroller.scrollTop = scrollTop;
-          if (focusKey && focusKey.indexOf('card:') === 0) restoreFocusKey(focusKey);
+          if (focusKey && (focusKey.indexOf('card:') === 0 || focusKey.indexOf('job:') === 0 || focusKey.indexOf('cancel-job:') === 0)) {
+            restoreFocusKey(focusKey);
+          }
         } else {
           renderStaleBanner(nextState);
           renderOnboarding(nextState);
@@ -4034,6 +4688,41 @@
           renderStaleBanner(app.state);
         } finally {
           app.pollInFlight = false;
+        }
+      }
+
+      async function performCancelJob(jobId) {
+        if (!jobId || app.cancellingJobIds.has(jobId)) return;
+        app.cancellingJobIds.add(jobId);
+        renderPrimaryLists();
+        try {
+          var res = await sidecarFetch('/api/action', {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'cancel-job',
+              jobId: jobId,
+              conversationId: app.conversationId,
+            }),
+          });
+          var json = await res.json().catch(function () { return {}; });
+          if (json && json.state) {
+            app.state = json.state;
+            app.lastStateSig = JSON.stringify(json.state);
+          }
+          if (!res.ok || json.ok === false) {
+            showToast((json && json.error) || ('取消任务失败 (' + res.status + ')'), true);
+            return;
+          }
+          var alreadyExited = Boolean(json.result && (json.result.alreadyExited || json.result.alreadyTerminal));
+          showToast(alreadyExited ? ('任务已结束并释放槽位：' + shortId(jobId)) : ('已取消任务：' + shortId(jobId)));
+          if (app.selectedSessionId && json.result && json.result.sessionId === app.selectedSessionId) {
+            fetchDetail(app.selectedSessionId, true);
+          }
+        } catch (err) {
+          showToast('取消任务失败：' + (err && err.message ? err.message : String(err)), true);
+        } finally {
+          app.cancellingJobIds.delete(jobId);
+          renderPrimaryLists();
         }
       }
 
@@ -4193,6 +4882,12 @@
           return;
         }
 
+        var cancelJobBtn = target.closest('[data-cancel-job]');
+        if (cancelJobBtn) {
+          performCancelJob(cancelJobBtn.getAttribute('data-cancel-job'));
+          return;
+        }
+
         var cardBtn = target.closest('[data-select-session]');
         if (cardBtn) {
           openSession(cardBtn.getAttribute('data-select-session'));
@@ -4288,6 +4983,24 @@
           if (app.expandedPrompts.has(key)) app.expandedPrompts.delete(key);
           else app.expandedPrompts.add(key);
           renderDetailPane();
+          return;
+        }
+
+        var jumpUnattrBtn = target.closest('[data-jump-unattr]');
+        if (jumpUnattrBtn && app.selectedSessionId) {
+          var unattrPath = jumpUnattrBtn.getAttribute('data-jump-unattr');
+          setDetailSubTab('files', false);
+          renderDetailPane();
+          var unattrRow = null;
+          var rows = elDetailPane.querySelectorAll('[data-unattr-path]');
+          for (var j = 0; j < rows.length; j++) {
+            if (rows[j].getAttribute('data-unattr-path') === unattrPath) {
+              unattrRow = rows[j];
+              break;
+            }
+          }
+          var targetNode = unattrRow || elDetailPane.querySelector('#unattributed-changes-section');
+          if (targetNode) targetNode.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
           return;
         }
 

@@ -1,21 +1,31 @@
 #!/usr/bin/env node
 import {
   DEFAULT_TIMEOUT_MS,
+  DEFAULT_WAIT_SECONDS,
   MAX_TIMEOUT_MS,
+  MAX_WAIT_SECONDS,
   MIN_TIMEOUT_MS,
+  MIN_WAIT_SECONDS,
   archiveCodexSession,
   cancelAllActiveProcesses,
   cancelAllActiveProcessesAsync,
+  cancelCodexJob,
   deleteCodexSession,
   dispatchCodexResume,
   dispatchCodexRun,
   getActiveDashboardState,
   getActiveProcessCount,
+  listActiveJobs,
+  reconcileActiveJobs,
   runCodexDoctor,
+  validateCancelParams,
   validateListParams,
   validateResumeParams,
   validateRunParams,
   validateSessionIdOnlyParams,
+  validateWaitParams,
+  waitCodexJobs,
+  warmCurrentProcessStartTime,
 } from './lib-codex-native.mjs';
 
 const SERVER_INFO = {
@@ -35,7 +45,7 @@ const TOOLS = [
   {
     name: 'codex_run',
     description:
-      'Start a new native headless OpenAI Codex CLI session in the target directory. Streams JSONL internally (zero raw log pollution), tracks file changes via workspace snapshot diff, binds the session to the Antigravity conversation, and returns a compact structured summary.',
+      'Start a new native headless OpenAI Codex CLI session in the target directory. Supports synchronous execution (omit waitSeconds) or async background execution (waitSeconds: 0..120), enforces cross-process slot and worktree write admission, tracks attributed file changes vs unattributed workspace diffs, and returns a compact structured summary.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -95,13 +105,19 @@ const TOOLS = [
           default: DEFAULT_TIMEOUT_MS,
           description: `Execution timeout in milliseconds (${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS}, default: ${DEFAULT_TIMEOUT_MS}).`,
         },
+        waitSeconds: {
+          type: 'integer',
+          minimum: MIN_WAIT_SECONDS,
+          maximum: MAX_WAIT_SECONDS,
+          description: `Optional async wait time in seconds (${MIN_WAIT_SECONDS}..${MAX_WAIT_SECONDS}). Omit for synchronous execution; 0 returns immediately after admission; 1..${MAX_WAIT_SECONDS} waits up to N seconds before returning running status while the job continues in the background.`,
+        },
       },
     },
   },
   {
     name: 'codex_resume',
     description:
-      'Resume an existing native Codex session by sessionId without overriding -C or -s, preserving prefix consistency for server-side Prompt Cache hits. Omit model/effort unless explicitly needed.',
+      'Resume an existing native Codex session by sessionId without overriding -C or -s, preserving prefix consistency for server-side Prompt Cache hits. Supports optional waitSeconds (0..120) for async background execution. Omit model/effort unless explicitly needed.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -137,13 +153,78 @@ const TOOLS = [
           default: DEFAULT_TIMEOUT_MS,
           description: `Execution timeout in milliseconds (${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS}, default: ${DEFAULT_TIMEOUT_MS}).`,
         },
+        waitSeconds: {
+          type: 'integer',
+          minimum: MIN_WAIT_SECONDS,
+          maximum: MAX_WAIT_SECONDS,
+          description: `Optional async wait time in seconds (${MIN_WAIT_SECONDS}..${MAX_WAIT_SECONDS}). Omit for synchronous execution; 0 returns immediately after admission; 1..${MAX_WAIT_SECONDS} waits up to N seconds before returning running status while the job continues in the background.`,
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_wait',
+    description:
+      'Wait for or poll one or more Codex background jobs by jobIds without consuming results. Terminal jobs return full results; active jobs return status snapshots. Timeout or client cancellation only ends this wait and never cancels background jobs.',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['jobIds'],
+      properties: {
+        jobIds: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: 'Non-empty array of job IDs to query or wait on.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['any', 'all'],
+          default: 'any',
+          description: '"any" returns as soon as any known job reaches a terminal state; "all" waits until all known jobs finish.',
+        },
+        waitSeconds: {
+          type: 'integer',
+          minimum: MIN_WAIT_SECONDS,
+          maximum: MAX_WAIT_SECONDS,
+          default: DEFAULT_WAIT_SECONDS,
+          description: `Maximum wait duration in seconds (${MIN_WAIT_SECONDS}..${MAX_WAIT_SECONDS}, default: ${DEFAULT_WAIT_SECONDS}). Pass 0 for a non-blocking snapshot query.`,
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_cancel',
+    description:
+      'Cancel an active or orphaned Codex job by jobId. Verifies PID and OS process start time before terminating the process tree, then marks the job cancelled and releases execution slots and write locks.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['jobId'],
+      properties: {
+        jobId: {
+          type: 'string',
+          description: 'Job ID returned by codex_run, codex_resume, or codex_list.',
+        },
       },
     },
   },
   {
     name: 'codex_list',
     description:
-      'List active (alive, non-archived, non-deleted) Codex Hub sessions grouped by Antigravity conversation, merged with native ~/.codex/state_5.sqlite.',
+      'List active (alive, non-archived, non-deleted) Codex Hub sessions grouped by Antigravity conversation, merged with native ~/.codex/state_<N>.sqlite, plus active non-terminal jobs.',
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -270,24 +351,41 @@ const MAX_MCP_FINAL_MESSAGE_CHARS = 12000;
 const MCP_FINAL_MESSAGE_HEAD_CHARS = 8000;
 const MCP_FINAL_MESSAGE_TAIL_CHARS = 2500;
 
-function shapeMcpToolPayload(result) {
-  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
-  if (typeof result.finalMessage !== 'string' || result.finalMessage.length <= MAX_MCP_FINAL_MESSAGE_CHARS) {
-    return result;
+function compactFinalMessageRecord(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  if (typeof obj.finalMessage !== 'string' || obj.finalMessage.length <= MAX_MCP_FINAL_MESSAGE_CHARS) {
+    return obj;
   }
-  const fullLen = result.finalMessage.length;
+  const fullLen = obj.finalMessage.length;
   const omitted = fullLen - MCP_FINAL_MESSAGE_HEAD_CHARS - MCP_FINAL_MESSAGE_TAIL_CHARS;
-  const head = result.finalMessage.slice(0, MCP_FINAL_MESSAGE_HEAD_CHARS);
-  const tail = result.finalMessage.slice(-MCP_FINAL_MESSAGE_TAIL_CHARS);
-  const sidHint = result.sessionId ? ` (sessionId=${result.sessionId})` : '';
+  const head = obj.finalMessage.slice(0, MCP_FINAL_MESSAGE_HEAD_CHARS);
+  const tail = obj.finalMessage.slice(-MCP_FINAL_MESSAGE_TAIL_CHARS);
+  const sidHint = obj.sessionId ? ` (sessionId=${obj.sessionId})` : '';
   const truncatedMessage =
     `${head}\n\n... [MCP 上下文保护：已省略中间 ${omitted} 字符，完整回复共 ${fullLen} 字符，已原样保存至本地 bindings 与 Codex Hub 侧边栏${sidHint}] ...\n\n${tail}`;
   return {
-    ...result,
+    ...obj,
     finalMessage: truncatedMessage,
     finalMessageTruncated: true,
     finalMessageTotalChars: fullLen,
   };
+}
+
+function shapeMcpToolPayload(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  let shaped = compactFinalMessageRecord(result);
+  if (Array.isArray(shaped.jobs)) {
+    let anyJobCompacted = false;
+    const nextJobs = shaped.jobs.map((job) => {
+      const compacted = compactFinalMessageRecord(job);
+      if (compacted !== job) anyJobCompacted = true;
+      return compacted;
+    });
+    if (anyJobCompacted) {
+      shaped = { ...shaped, jobs: nextJobs };
+    }
+  }
+  return shaped;
 }
 
 function formatToolResult(result, forceError = false) {
@@ -316,16 +414,40 @@ async function handleToolCall(name, args = {}, signal) {
   switch (name) {
     case 'codex_run': {
       const validated = validateRunParams(args, { allowSignal: false });
-      const res = await dispatchCodexRun({ ...validated, signal });
+      const res = await dispatchCodexRun(
+        validated.waitSeconds !== undefined
+          ? { ...validated, waitSignal: signal }
+          : { ...validated, signal },
+      );
       return formatToolResult(res);
     }
     case 'codex_resume': {
       const validated = validateResumeParams(args, { allowSignal: false });
-      const res = await dispatchCodexResume({ ...validated, signal });
+      const res = await dispatchCodexResume(
+        validated.waitSeconds !== undefined
+          ? { ...validated, waitSignal: signal }
+          : { ...validated, signal },
+      );
+      return formatToolResult(res);
+    }
+    case 'codex_wait': {
+      const validated = validateWaitParams(args, { allowSignal: false });
+      const res = await waitCodexJobs({ ...validated, signal });
+      return formatToolResult(res);
+    }
+    case 'codex_cancel': {
+      const { jobId } = validateCancelParams(args);
+      const res = await cancelCodexJob(jobId);
       return formatToolResult(res);
     }
     case 'codex_list': {
       const validated = validateListParams(args);
+      const jobs =
+        validated.scope === 'current'
+          ? validated.agyConversationId
+            ? listActiveJobs({ agyConversationId: validated.agyConversationId })
+            : []
+          : listActiveJobs();
       const state = getActiveDashboardState(validated.agyConversationId);
       if (validated.scope === 'current') {
         return formatToolResult({
@@ -334,11 +456,12 @@ async function handleToolCall(name, args = {}, signal) {
           stale: state.stale,
           sqliteStatus: state.sqliteStatus,
           currentSessions: state.currentSessions,
+          jobs,
           stats: state.stats,
           codexStatus: state.codexStatus,
         });
       }
-      return formatToolResult({ ok: true, ...state });
+      return formatToolResult({ ok: true, ...state, jobs });
     }
     case 'codex_archive': {
       const { sessionId } = validateSessionIdOnlyParams(args, 'codex_archive');
@@ -806,6 +929,14 @@ async function shutdownServer(reason, exitCode = 0) {
   }
   process.exit(exitCode);
 }
+
+// Reconcile orphaned/lost jobs from prior exited MCP servers on startup (never modifies live owners)
+try {
+  reconcileActiveJobs({ cleanupExpired: true });
+} catch (err) {
+  logErr(`startup job reconciliation error: ${err?.message || err}`);
+}
+warmCurrentProcessStartTime();
 
 process.stdin.on('data', (chunk) => {
   if (streamClosed) return;
