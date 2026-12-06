@@ -12,6 +12,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   getActiveDashboardState,
+  getAgyConversationTranscript,
   getSessionDetail,
   getFilePreviewOrDiff,
   archiveCodexSession,
@@ -578,6 +579,10 @@ export async function createDashboardServer(options = {}) {
       getActiveDashboardState,
     getSessionDetail:
       apiOverrides.getSessionDetail || options.getSessionDetail || getSessionDetail,
+    getAgyConversationTranscript:
+      apiOverrides.getAgyConversationTranscript ||
+      options.getAgyConversationTranscript ||
+      getAgyConversationTranscript,
     getFilePreviewOrDiff:
       apiOverrides.getFilePreviewOrDiff || options.getFilePreviewOrDiff || getFilePreviewOrDiff,
     archiveCodexSession:
@@ -894,6 +899,41 @@ export async function createDashboardServer(options = {}) {
         return;
       }
       sendJson(res, 200, detail);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/agy-conversation') {
+      if (!canAccessSessions()) {
+        sendJson(res, 403, {
+          ok: false,
+          errorCode: 'ERR_HOST_AUTH_REQUIRED',
+          error:
+            'Standalone mode is restricted to diagnostics; launch Codex Hub via Antigravity Desktop or pass --trusted-local.',
+        });
+        return;
+      }
+      const convId = (
+        urlObj.searchParams.get('id') ||
+        urlObj.searchParams.get('conversationId') ||
+        ''
+      ).trim();
+      const limitParam = urlObj.searchParams.get('limit') || '60';
+      if (!convId) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'ERR_MISSING_CONVERSATION_ID: Query parameter "id" is required',
+        });
+        return;
+      }
+      const transcript = await api.getAgyConversationTranscript(convId, { limit: limitParam });
+      if (!transcript || transcript.ok === false) {
+        sendJson(res, resolveErrorStatus(transcript, 400), {
+          ok: false,
+          error: transcript?.error || `Conversation "${convId}" not available`,
+        });
+        return;
+      }
+      sendJson(res, 200, transcript);
       return;
     }
 

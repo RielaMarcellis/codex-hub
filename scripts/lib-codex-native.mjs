@@ -3726,10 +3726,37 @@ const AGY_BRAIN_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'brain')
 const AGY_CONV_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALLOWED_CALLER_KINDS = new Set(['main', 'swarm', 'subagent', 'unknown', 'unbound']);
+const AGY_SUMMARIES_CACHE_TTL_MS = 2000;
+const AGY_BRAIN_INDEX_CACHE_TTL_MS = 3000;
+const MAX_PBTXT_READ_BYTES = 64 * 1024;
+const MAX_AGY_TRANSCRIPT_READ_BYTES = 2 * 1024 * 1024;
+const MAX_AGY_TRANSCRIPT_ENTRY_CHARS = 8000;
+const agySummariesCache = new Map();
+const agyBrainReverseCache = new Map();
+
+export function getAgyDataDir(override) {
+  if (typeof override === 'string' && override.trim()) {
+    return path.resolve(override.trim());
+  }
+  if (typeof process.env.CODEX_HUB_AGY_DATA_DIR === 'string' && process.env.CODEX_HUB_AGY_DATA_DIR.trim()) {
+    return path.resolve(process.env.CODEX_HUB_AGY_DATA_DIR.trim());
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity');
+}
+
+export function clearAgyLocalMetadataCache() {
+  agySummariesCache.clear();
+  agyBrainReverseCache.clear();
+}
 
 function sanitizeCallerRole(raw) {
   if (typeof raw !== 'string') return '';
   return raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 48);
+}
+
+function sanitizeAgyTitle(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 160);
 }
 
 function readJsonFileBounded(filePath, maxBytes = 256 * 1024) {
@@ -3740,6 +3767,260 @@ function readJsonFileBounded(filePath, maxBytes = 256 * 1024) {
   } catch {
     return null;
   }
+}
+
+function decodePbtxtString(escaped) {
+  const bytes = [];
+  for (let i = 0; i < escaped.length; i++) {
+    const ch = escaped[i];
+    if (ch !== '\\' || i + 1 >= escaped.length) {
+      const buf = Buffer.from(ch, 'utf8');
+      for (const b of buf) bytes.push(b);
+      continue;
+    }
+    const next = escaped[i + 1];
+    if (next >= '0' && next <= '7') {
+      let oct = next;
+      let j = i + 2;
+      while (j < escaped.length && oct.length < 3 && escaped[j] >= '0' && escaped[j] <= '7') {
+        oct += escaped[j];
+        j++;
+      }
+      bytes.push(Number.parseInt(oct, 8) & 0xff);
+      i = j - 1;
+      continue;
+    }
+    if (next === 'x' && i + 3 < escaped.length && /^[0-9a-fA-F]{2}$/.test(escaped.slice(i + 2, i + 4))) {
+      bytes.push(Number.parseInt(escaped.slice(i + 2, i + 4), 16) & 0xff);
+      i += 3;
+      continue;
+    }
+    if (next === 'u' && i + 5 < escaped.length && /^[0-9a-fA-F]{4}$/.test(escaped.slice(i + 2, i + 6))) {
+      const codeUnit = Number.parseInt(escaped.slice(i + 2, i + 6), 16);
+      const buf = Buffer.from(String.fromCharCode(codeUnit), 'utf8');
+      for (const b of buf) bytes.push(b);
+      i += 5;
+      continue;
+    }
+    let decodedChar = next;
+    if (next === 'n') decodedChar = '\n';
+    else if (next === 'r') decodedChar = '\r';
+    else if (next === 't') decodedChar = '\t';
+    else if (next === '"') decodedChar = '"';
+    else if (next === "'") decodedChar = "'";
+    else if (next === '\\') decodedChar = '\\';
+    const buf = Buffer.from(decodedChar, 'utf8');
+    for (const b of buf) bytes.push(b);
+    i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function readAgyAnnotationTitle(convId, agyDataDir) {
+  if (!AGY_CONV_UUID_RE.test(String(convId || ''))) return { found: false, title: '' };
+  const filePath = path.join(agyDataDir, 'annotations', `${convId}.pbtxt`);
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size < 0 || st.size > MAX_PBTXT_READ_BYTES) {
+      return { found: false, title: '' };
+    }
+    const text = fs.readFileSync(filePath, 'utf8');
+    const match = text.match(/(?:^|[\s\r\n])title\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (!match) return { found: true, title: '' };
+    return { found: true, title: sanitizeAgyTitle(decodePbtxtString(match[1])) };
+  } catch {
+    return { found: false, title: '' };
+  }
+}
+
+function readAgySummariesSnapshot(agyDataDir) {
+  const cacheKey = normalizePathForCompare(agyDataDir);
+  const now = Date.now();
+  const cached = agySummariesCache.get(cacheKey);
+  if (cached && now - cached.fetchedAtMs < AGY_SUMMARIES_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const empty = { fetchedAtMs: now, ok: false, byId: new Map(), parentsById: new Map() };
+  if (!DatabaseSync) {
+    agySummariesCache.set(cacheKey, empty);
+    return empty;
+  }
+  const dbPath = path.join(agyDataDir, 'conversation_summaries.db');
+  if (!safeFileExists(dbPath)) {
+    agySummariesCache.set(cacheKey, empty);
+    return empty;
+  }
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const byId = new Map();
+    const parentsById = new Map();
+    const rows = db
+      .prepare(
+        `SELECT conversation_id, title, parent_conversation_id, nesting_depth, agent_name, status, killed, last_modified_time
+         FROM conversation_summaries`,
+      )
+      .all();
+    for (const row of rows) {
+      const id = String(row?.conversation_id || '').trim();
+      if (!id) continue;
+      const parentId = String(row?.parent_conversation_id || '').trim();
+      const entry = {
+        conversationId: id,
+        title: sanitizeAgyTitle(String(row?.title || '')),
+        parentConversationId: parentId,
+        nestingDepth: Number(row?.nesting_depth) || 0,
+        agentName: sanitizeCallerRole(String(row?.agent_name || '')),
+        status: String(row?.status || '').trim(),
+        killed: Boolean(row?.killed),
+        lastModifiedTime: String(row?.last_modified_time || '').trim(),
+      };
+      byId.set(id.toLowerCase(), entry);
+      if (parentId) {
+        parentsById.set(id.toLowerCase(), parentId);
+      }
+    }
+    try {
+      const parentRows = db
+        .prepare('SELECT conversation_id, parent_id FROM conversation_parents')
+        .all();
+      for (const prow of parentRows) {
+        const cid = String(prow?.conversation_id || '').trim();
+        const pid = String(prow?.parent_id || '').trim();
+        if (cid && pid && !parentsById.has(cid.toLowerCase())) {
+          parentsById.set(cid.toLowerCase(), pid);
+        }
+      }
+    } catch {
+      // Optional table across Antigravity versions
+    }
+    const snap = { fetchedAtMs: now, ok: true, byId, parentsById };
+    agySummariesCache.set(cacheKey, snap);
+    return snap;
+  } catch {
+    if (cached && cached.ok) return cached;
+    agySummariesCache.set(cacheKey, empty);
+    return empty;
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+function readBrainReverseIndex(brainDir) {
+  const cacheKey = normalizePathForCompare(brainDir);
+  const now = Date.now();
+  const cached = agyBrainReverseCache.get(cacheKey);
+  if (cached && now - cached.fetchedAtMs < AGY_BRAIN_INDEX_CACHE_TTL_MS) {
+    return cached;
+  }
+
+  const byChildId = new Map();
+  const childrenByRoot = new Map();
+  const addChildToRoot = (rootId, item) => {
+    const key = rootId.toLowerCase();
+    let list = childrenByRoot.get(key);
+    if (!list) {
+      list = [];
+      childrenByRoot.set(key, list);
+    }
+    const exists = list.findIndex(
+      (x) => x.conversationId.toLowerCase() === item.conversationId.toLowerCase(),
+    );
+    if (exists >= 0) {
+      // Prefer swarm classification over generic subagent descriptor
+      if (item.callerKind === 'swarm' && list[exists].callerKind !== 'swarm') {
+        list[exists] = item;
+      }
+    } else {
+      list.push(item);
+    }
+  };
+
+  try {
+    const entries = fs.readdirSync(brainDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !AGY_CONV_UUID_RE.test(ent.name)) continue;
+      const parentDirId = ent.name;
+      const sysDir = path.join(brainDir, parentDirId, '.system_generated');
+
+      // 1. Swarm roster
+      const membersDoc = readJsonFileBounded(path.join(sysDir, 'swarm', 'members.json'));
+      if (membersDoc && membersDoc.members && typeof membersDoc.members === 'object') {
+        for (const [memberName, memberInfo] of Object.entries(membersDoc.members)) {
+          const cid = String(memberInfo?.conversation_id || '').trim();
+          if (!cid || !AGY_CONV_UUID_RE.test(cid)) continue;
+          if (cid.toLowerCase() === parentDirId.toLowerCase()) continue;
+          const info = {
+            conversationId: cid,
+            parentConversationId: parentDirId,
+            rootConversationId: parentDirId,
+            callerKind: 'swarm',
+            callerRole: sanitizeCallerRole(memberName),
+            state: String(memberInfo?.phase || memberInfo?.desired_state || '').trim(),
+            killed: Boolean(memberInfo?.killed),
+          };
+          byChildId.set(cid.toLowerCase(), info);
+          addChildToRoot(parentDirId, info);
+        }
+      }
+
+      // 2. Subagent descriptors
+      const subDir = path.join(sysDir, 'subagents');
+      let subFiles = [];
+      try {
+        subFiles = fs.readdirSync(subDir);
+      } catch {
+        subFiles = [];
+      }
+      for (const sf of subFiles) {
+        if (!sf.endsWith('.json')) continue;
+        const cidFromName = sf.slice(0, -5);
+        if (!AGY_CONV_UUID_RE.test(cidFromName)) continue;
+        const subDoc = readJsonFileBounded(path.join(subDir, sf));
+        const cid = String(subDoc?.conversationId || cidFromName).trim();
+        if (!AGY_CONV_UUID_RE.test(cid) || cid.toLowerCase() === parentDirId.toLowerCase()) continue;
+        const desc = subDoc?.subagentDescriptor;
+        const rawRole = sanitizeCallerRole(desc?.role || '');
+        const rawType = sanitizeCallerRole(desc?.typeName || '');
+        const swarmRoleMatch = rawRole.match(/^Swarm Worker\s*\(([^)]+)\)$/i);
+        let callerKind = 'subagent';
+        let callerRole = rawRole || rawType;
+        if (swarmRoleMatch) {
+          callerKind = 'swarm';
+          callerRole = sanitizeCallerRole(swarmRoleMatch[1]);
+        } else if (rawType.toLowerCase() === 'worker' && /^swarm\b/i.test(rawRole)) {
+          callerKind = 'swarm';
+          callerRole = rawRole;
+        }
+        const info = {
+          conversationId: cid,
+          parentConversationId: parentDirId,
+          rootConversationId: parentDirId,
+          callerKind,
+          callerRole,
+          state: String(subDoc?.state || '').trim(),
+          killed: false,
+        };
+        const existing = byChildId.get(cid.toLowerCase());
+        if (!existing || (callerKind === 'swarm' && existing.callerKind !== 'swarm')) {
+          byChildId.set(cid.toLowerCase(), info);
+        }
+        addChildToRoot(parentDirId, info);
+      }
+    }
+  } catch {
+    // brain directory unreadable or absent
+  }
+
+  const idx = { fetchedAtMs: now, byChildId, childrenByRoot };
+  agyBrainReverseCache.set(cacheKey, idx);
+  return idx;
 }
 
 export function resolveAgyCallerInfo({
@@ -3810,7 +4091,125 @@ export function resolveAgyCallerInfo({
   return { callerKind: 'subagent', callerRole: '' };
 }
 
-export async function resolveAgyConversationMeta(explicitConvId) {
+export function resolveAgyLocalMetadata(
+  convId,
+  { hintRootId = '', hintTitle = '', agyDataDir } = {},
+) {
+  const id = typeof convId === 'string' ? convId.trim() : '';
+  const cleanHintRoot = typeof hintRootId === 'string' ? hintRootId.trim() : '';
+  const cleanHintTitle = sanitizeAgyTitle(hintTitle);
+
+  if (!id || id === 'unbound') {
+    return {
+      foundOnDisk: false,
+      liveTitleFound: false,
+      conversationId: 'unbound',
+      rootConversationId: 'unbound',
+      parentConversationId: '',
+      title: '',
+      callerKind: 'unbound',
+      callerRole: '',
+      status: '',
+    };
+  }
+
+  const effectiveAgyDir = getAgyDataDir(agyDataDir);
+  const brainDir = path.join(effectiveAgyDir, 'brain');
+  const summaries = readAgySummariesSnapshot(effectiveAgyDir);
+  const brainIdx = readBrainReverseIndex(brainDir);
+
+  const lowerId = id.toLowerCase();
+  const summaryRow = summaries.byId.get(lowerId) || null;
+  const brainChild = brainIdx.byChildId.get(lowerId) || null;
+  const selfAnnotation = readAgyAnnotationTitle(id, effectiveAgyDir);
+  const selfBrainExists =
+    AGY_CONV_UUID_RE.test(id) && Boolean(safeStat(path.join(brainDir, id))?.isDirectory());
+
+  const foundOnDisk = Boolean(summaryRow || brainChild || selfAnnotation.found || selfBrainExists);
+
+  // Walk up parent chain (max 8 hops) across SQLite summaries + brain reverse index
+  let parentId =
+    summaryRow?.parentConversationId ||
+    summaries.parentsById.get(lowerId) ||
+    brainChild?.parentConversationId ||
+    '';
+  let rootId = id;
+  if (parentId) {
+    const visited = new Set([lowerId]);
+    let cur = parentId;
+    rootId = cur;
+    for (let depth = 0; depth < 8; depth++) {
+      const curLower = cur.toLowerCase();
+      if (visited.has(curLower)) break;
+      visited.add(curLower);
+      const nextParent =
+        summaries.byId.get(curLower)?.parentConversationId ||
+        summaries.parentsById.get(curLower) ||
+        brainIdx.byChildId.get(curLower)?.parentConversationId ||
+        '';
+      if (!nextParent || nextParent.toLowerCase() === curLower) {
+        rootId = cur;
+        break;
+      }
+      cur = nextParent;
+      rootId = cur;
+    }
+  } else if (cleanHintRoot && cleanHintRoot !== 'unbound' && cleanHintRoot !== id) {
+    rootId = cleanHintRoot;
+  }
+
+  // Live authoritative title for root conversation: SQLite summary title -> annotations/<rootId>.pbtxt
+  const rootSummary = summaries.byId.get(rootId.toLowerCase()) || null;
+  const rootAnnotation =
+    rootId.toLowerCase() === lowerId ? selfAnnotation : readAgyAnnotationTitle(rootId, effectiveAgyDir);
+  const liveTitle = rootSummary?.title || rootAnnotation.title || '';
+  const liveTitleFound = Boolean(liveTitle);
+  const resolvedTitle = liveTitle || cleanHintTitle || '';
+
+  let callerKind = 'unknown';
+  let callerRole = '';
+
+  if (parentId || (rootId && rootId !== 'unbound' && rootId !== id)) {
+    const resolved = resolveAgyCallerInfo({
+      agyConversationId: id,
+      agyRootConversationId: rootId,
+      parentConversationId: parentId,
+      brainDir,
+    });
+    callerKind = resolved.callerKind;
+    callerRole = resolved.callerRole;
+    if (callerKind === 'subagent' && !callerRole) {
+      if (brainChild?.callerKind === 'swarm') {
+        callerKind = 'swarm';
+        callerRole = brainChild.callerRole;
+      } else if (brainChild?.callerRole) {
+        callerRole = brainChild.callerRole;
+      } else if (summaryRow?.agentName && summaryRow.agentName.toLowerCase() !== 'coordinator') {
+        callerRole = summaryRow.agentName;
+      }
+    }
+  } else if (foundOnDisk) {
+    callerKind = 'main';
+    callerRole = '';
+  } else {
+    callerKind = 'unknown';
+    callerRole = '';
+  }
+
+  return {
+    foundOnDisk,
+    liveTitleFound,
+    conversationId: id,
+    rootConversationId: rootId,
+    parentConversationId: parentId,
+    title: resolvedTitle,
+    callerKind,
+    callerRole,
+    status: summaryRow?.status || brainChild?.state || '',
+  };
+}
+
+export async function resolveAgyConversationMeta(explicitConvId, options = {}) {
   const explicit =
     typeof explicitConvId === 'string' && explicitConvId.trim() ? explicitConvId.trim() : '';
   const envConv =
@@ -3823,6 +4222,7 @@ export async function resolveAgyConversationMeta(explicitConvId) {
   // P2-16: Never guess another active conversation via ListConversations when ID is absent.
   if (!candidateId) {
     return {
+      conversationId: 'unbound',
       rootConversationId: 'unbound',
       parentConversationId: '',
       title: '',
@@ -3831,13 +4231,18 @@ export async function resolveAgyConversationMeta(explicitConvId) {
     };
   }
 
+  const effectiveAgyDir = getAgyDataDir(options.agyDataDir);
+  const brainDir = path.join(effectiveAgyDir, 'brain');
+  const localMeta = resolveAgyLocalMetadata(candidateId, { agyDataDir: effectiveAgyDir });
+
   if (!process.env.ANTIGRAVITY_LS_ADDRESS) {
     return {
-      rootConversationId: candidateId,
-      parentConversationId: '',
-      title: '',
-      callerKind: 'unknown',
-      callerRole: '',
+      conversationId: candidateId,
+      rootConversationId: localMeta.rootConversationId || candidateId,
+      parentConversationId: localMeta.parentConversationId || '',
+      title: localMeta.title || '',
+      callerKind: localMeta.foundOnDisk ? localMeta.callerKind : 'unknown',
+      callerRole: localMeta.foundOnDisk ? localMeta.callerRole : '',
     };
   }
 
@@ -3846,19 +4251,23 @@ export async function resolveAgyConversationMeta(explicitConvId) {
   });
   if (!conv) {
     return {
-      rootConversationId: candidateId,
-      parentConversationId: '',
-      title: '',
-      callerKind: 'unknown',
-      callerRole: '',
+      conversationId: candidateId,
+      rootConversationId: localMeta.rootConversationId || candidateId,
+      parentConversationId: localMeta.parentConversationId || '',
+      title: localMeta.title || '',
+      callerKind: localMeta.foundOnDisk ? localMeta.callerKind : 'unknown',
+      callerRole: localMeta.foundOnDisk ? localMeta.callerRole : '',
     };
   }
-  const rootId = conv.metadata?.rootConversationId || conv.id || candidateId;
-  const parentId = String(conv.metadata?.parentConversationId || '').trim();
+  const rootId =
+    conv.metadata?.rootConversationId || localMeta.rootConversationId || conv.id || candidateId;
+  const parentId =
+    String(conv.metadata?.parentConversationId || '').trim() || localMeta.parentConversationId || '';
   const caller = resolveAgyCallerInfo({
     agyConversationId: candidateId,
     agyRootConversationId: rootId,
     parentConversationId: parentId,
+    brainDir,
   });
   let title = pickConversationTitle(conv);
   if (rootId && rootId !== candidateId) {
@@ -3869,12 +4278,290 @@ export async function resolveAgyConversationMeta(explicitConvId) {
       title = pickConversationTitle(rootConv) || title;
     }
   }
+  if (!title) {
+    const rootLocal = resolveAgyLocalMetadata(rootId, { agyDataDir: effectiveAgyDir });
+    title = rootLocal.title || localMeta.title || '';
+  }
   return {
+    conversationId: candidateId,
     rootConversationId: rootId,
     parentConversationId: parentId,
     title,
     callerKind: caller.callerKind,
-    callerRole: caller.callerRole,
+    callerRole: caller.callerRole || localMeta.callerRole || '',
+  };
+}
+
+function stripUserRequestTags(raw) {
+  let text = String(raw || '');
+  const m = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  if (m) return m[1].trim();
+  text = text.replace(/<\/?ADDITIONAL_METADATA>[\s\S]*$/i, '').trim();
+  return text.trim();
+}
+
+function summarizeTranscriptToolCalls(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return '';
+  const parts = [];
+  for (const tc of toolCalls.slice(0, 8)) {
+    const name = String(tc?.name || tc?.tool_name || 'tool').trim();
+    const args = tc?.arguments || tc?.args;
+    let hint = '';
+    if (args && typeof args === 'object') {
+      const candidate =
+        args.ToolName ||
+        args.toolName ||
+        args.title ||
+        args.Role ||
+        args.name ||
+        args.Path ||
+        args.CommandLine;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        hint = `(${candidate.trim().slice(0, 48)})`;
+      }
+    }
+    parts.push(`${name}${hint}`);
+  }
+  if (toolCalls.length > 8) parts.push(`+${toolCalls.length - 8}`);
+  return parts.join(', ');
+}
+
+function parseAgyTranscriptText(rawText, limit) {
+  const lines = rawText.split(/\r?\n/);
+  const entries = [];
+  let totalSteps = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== 'object') continue;
+    totalSteps++;
+    const stepIndex = Number.isFinite(Number(obj.step_index)) ? Number(obj.step_index) : totalSteps - 1;
+    const type = String(obj.type || '').trim();
+    const createdAt = typeof obj.created_at === 'string' ? obj.created_at : '';
+    const status = String(obj.status || '').trim();
+
+    if (type === 'USER_INPUT') {
+      const clean = stripUserRequestTags(obj.content || '');
+      if (!clean) continue;
+      entries.push({
+        stepIndex,
+        role: 'user',
+        label: '用户',
+        text: clean.slice(0, MAX_AGY_TRANSCRIPT_ENTRY_CHARS),
+        truncated: clean.length > MAX_AGY_TRANSCRIPT_ENTRY_CHARS,
+        timestamp: createdAt,
+      });
+    } else if (type === 'PLANNER_RESPONSE') {
+      const content = typeof obj.content === 'string' ? obj.content.trim() : '';
+      const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+      const model = typeof obj.model === 'string' ? obj.model : '';
+      if (content) {
+        entries.push({
+          stepIndex,
+          role: 'assistant',
+          label: 'Agent 回复',
+          model,
+          text: content.slice(0, MAX_AGY_TRANSCRIPT_ENTRY_CHARS),
+          truncated: content.length > MAX_AGY_TRANSCRIPT_ENTRY_CHARS,
+          toolSummary: toolCalls.length > 0 ? summarizeTranscriptToolCalls(toolCalls) : '',
+          timestamp: createdAt,
+        });
+      } else if (toolCalls.length > 0) {
+        const toolSummary = summarizeTranscriptToolCalls(toolCalls);
+        entries.push({
+          stepIndex,
+          role: 'tool',
+          label: '工具调用',
+          model,
+          text: toolSummary,
+          truncated: false,
+          timestamp: createdAt,
+        });
+      }
+    } else if (type === 'SYSTEM_MESSAGE') {
+      const raw = String(obj.content || '').trim();
+      if (!raw) continue;
+      const msgMatch = raw.match(/\[Message\][^\n]*?content=([\s\S]*?)(?:\n<\/SYSTEM_MESSAGE>|$)/i);
+      const body = (msgMatch ? msgMatch[1] : raw.replace(/^The following is a <SYSTEM_MESSAGE>[\s\S]*?<SYSTEM_MESSAGE>\s*/i, '').replace(/<\/SYSTEM_MESSAGE>\s*$/i, '')).trim();
+      if (!body) continue;
+      const capped = body.slice(0, 1200);
+      entries.push({
+        stepIndex,
+        role: 'system',
+        label: '系统 / 协作消息',
+        text: capped,
+        truncated: body.length > 1200,
+        timestamp: createdAt,
+      });
+    } else if (status === 'ERROR' && typeof obj.error === 'string' && obj.error.trim()) {
+      entries.push({
+        stepIndex,
+        role: 'error',
+        label: '执行错误',
+        text: obj.error.trim().slice(0, 1200),
+        truncated: obj.error.trim().length > 1200,
+        timestamp: createdAt,
+      });
+    }
+  }
+
+  return {
+    totalSteps,
+    entries: entries.slice(-limit),
+  };
+}
+
+export function getAgyConversationTranscript(convId, options = {}) {
+  const id = typeof convId === 'string' ? convId.trim() : '';
+  if (!AGY_CONV_UUID_RE.test(id)) {
+    return { ok: false, status: 400, error: 'Invalid Antigravity conversation ID' };
+  }
+
+  const limit = Math.max(1, Math.min(Number.parseInt(String(options.limit || '60'), 10) || 60, 120));
+  const effectiveAgyDir = getAgyDataDir(options.agyDataDir);
+  const brainDir = path.join(effectiveAgyDir, 'brain');
+  const summaries = readAgySummariesSnapshot(effectiveAgyDir);
+  const brainIdx = readBrainReverseIndex(brainDir);
+
+  const meta = resolveAgyLocalMetadata(id, { agyDataDir: effectiveAgyDir });
+  const rootId = meta.rootConversationId && AGY_CONV_UUID_RE.test(meta.rootConversationId)
+    ? meta.rootConversationId
+    : id;
+  const rootMeta =
+    rootId.toLowerCase() === id.toLowerCase()
+      ? meta
+      : resolveAgyLocalMetadata(rootId, { agyDataDir: effectiveAgyDir });
+
+  // Build related conversations under the same root (main + swarm workers + subagents)
+  const relatedMap = new Map();
+  const pushRelated = (cid, kind, role, statusOverride = '') => {
+    if (!AGY_CONV_UUID_RE.test(cid)) return;
+    const key = cid.toLowerCase();
+    const sRow = summaries.byId.get(key);
+    const tPath = path.join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const hasTranscript = Boolean(safeLstat(tPath)?.isFile());
+    const existing = relatedMap.get(key);
+    if (existing) {
+      if (kind === 'swarm' && existing.callerKind !== 'swarm') {
+        existing.callerKind = 'swarm';
+        existing.callerRole = role || existing.callerRole;
+      }
+      return;
+    }
+    relatedMap.set(key, {
+      conversationId: cid,
+      callerKind: kind,
+      callerRole: role || '',
+      title:
+        kind === 'main'
+          ? rootMeta.title || sRow?.title || `对话 ${cid.slice(0, 8)}`
+          : kind === 'swarm'
+            ? (role ? `Swarm · ${role}` : 'Swarm')
+            : (role ? `Subagent · ${role}` : 'Subagent'),
+      status: statusOverride || sRow?.status || '',
+      killed: Boolean(sRow?.killed),
+      hasTranscript,
+      lastModifiedTime: sRow?.lastModifiedTime || '',
+    });
+  };
+
+  pushRelated(rootId, 'main', '');
+  const brainChildren = brainIdx.childrenByRoot.get(rootId.toLowerCase()) || [];
+  for (const child of brainChildren) {
+    pushRelated(child.conversationId, child.callerKind, child.callerRole, child.state || '');
+  }
+  // Also include any children found via SQLite summaries under this root
+  for (const row of summaries.byId.values()) {
+    if (!row.parentConversationId) continue;
+    if (row.parentConversationId.toLowerCase() === rootId.toLowerCase()) {
+      const childMeta = resolveAgyLocalMetadata(row.conversationId, { agyDataDir: effectiveAgyDir });
+      pushRelated(row.conversationId, childMeta.callerKind, childMeta.callerRole, row.status);
+    }
+  }
+  if (!relatedMap.has(id.toLowerCase())) {
+    pushRelated(id, meta.callerKind, meta.callerRole, meta.status);
+  }
+
+  const kindOrder = { main: 0, swarm: 1, subagent: 2, unknown: 3, unbound: 4 };
+  const relatedConversations = [...relatedMap.values()]
+    .sort((a, b) => {
+      const ka = kindOrder[a.callerKind] ?? 9;
+      const kb = kindOrder[b.callerKind] ?? 9;
+      if (ka !== kb) return ka - kb;
+      return String(b.lastModifiedTime || '').localeCompare(String(a.lastModifiedTime || ''));
+    })
+    .slice(0, 40);
+
+  // Read transcript.jsonl safely (bounded tail read, no symlink escape)
+  const transcriptPath = path.join(brainDir, id, '.system_generated', 'logs', 'transcript.jsonl');
+  let hasTranscript = false;
+  let transcriptTruncated = false;
+  let totalSteps = 0;
+  let entries = [];
+
+  try {
+    const lst = fs.lstatSync(transcriptPath);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      const realBrain = fs.realpathSync(brainDir);
+      const realFile = fs.realpathSync(transcriptPath);
+      if (isPathInsideRoot(realBrain, realFile)) {
+        hasTranscript = true;
+        let rawText = '';
+        if (lst.size > MAX_AGY_TRANSCRIPT_READ_BYTES) {
+          transcriptTruncated = true;
+          const fd = fs.openSync(realFile, 'r');
+          try {
+            const buf = Buffer.allocUnsafe(MAX_AGY_TRANSCRIPT_READ_BYTES);
+            const startOffset = lst.size - MAX_AGY_TRANSCRIPT_READ_BYTES;
+            const bytesRead = fs.readSync(fd, buf, 0, buf.length, startOffset);
+            rawText = buf.subarray(0, bytesRead).toString('utf8');
+            const firstNl = rawText.indexOf('\n');
+            if (firstNl >= 0) rawText = rawText.slice(firstNl + 1);
+          } finally {
+            fs.closeSync(fd);
+          }
+        } else if (lst.size > 0) {
+          rawText = fs.readFileSync(realFile, 'utf8');
+        }
+        const parsed = parseAgyTranscriptText(rawText, limit);
+        totalSteps = parsed.totalSteps;
+        entries = parsed.entries;
+      }
+    }
+  } catch {
+    // transcript missing or unreadable
+  }
+
+  return {
+    ok: true,
+    conversationId: id,
+    rootConversationId: rootId,
+    parentConversationId: meta.parentConversationId || '',
+    title:
+      meta.callerKind === 'main'
+        ? meta.title || `对话 ${id.slice(0, 8)}`
+        : meta.callerKind === 'swarm'
+          ? (meta.callerRole ? `Swarm · ${meta.callerRole}` : 'Swarm')
+          : meta.callerKind === 'subagent'
+            ? (meta.callerRole ? `Subagent · ${meta.callerRole}` : 'Subagent')
+            : meta.title || `对话 ${id.slice(0, 8)}`,
+    rootTitle: rootMeta.title || '',
+    callerKind: meta.callerKind,
+    callerRole: meta.callerRole,
+    status: meta.status || '',
+    conversationUri: `conversation://${id}`,
+    hasTranscript,
+    transcriptTruncated,
+    totalSteps,
+    entries,
+    relatedConversations,
   };
 }
 
@@ -4441,6 +5128,26 @@ function toConflictingJobSummary(job) {
 }
 
 function toDashboardJobSummary(job, nowMs = Date.now()) {
+  const rawConvId = job.agyConversationId || job.agyRootConversationId || 'unbound';
+  const rawRootId = job.agyRootConversationId || rawConvId;
+  const rawTitle = job.agyConversationTitle || '';
+  const localMeta = resolveAgyLocalMetadata(rawConvId, {
+    hintRootId: rawRootId,
+    hintTitle: rawTitle,
+  });
+  const agyRootConversationId =
+    localMeta.foundOnDisk && localMeta.rootConversationId
+      ? localMeta.rootConversationId
+      : rawRootId;
+  const agyConversationTitle = localMeta.liveTitleFound
+    ? localMeta.title
+    : rawTitle || localMeta.title || '';
+  const agyCallerKind = localMeta.foundOnDisk
+    ? localMeta.callerKind
+    : job.agyCallerKind || 'unbound';
+  const agyCallerRole = localMeta.foundOnDisk
+    ? localMeta.callerRole
+    : sanitizeCallerRole(job.agyCallerRole || '');
   return {
     jobId: job.jobId,
     sessionId: job.sessionId || null,
@@ -4460,11 +5167,11 @@ function toDashboardJobSummary(job, nowMs = Date.now()) {
     elapsedMs: computeJobElapsedMs(job, nowMs),
     durationMs: typeof job.durationMs === 'number' ? job.durationMs : null,
     lastEvent: job.lastEvent || null,
-    agyConversationId: job.agyConversationId || job.agyRootConversationId || 'unbound',
-    agyRootConversationId: job.agyRootConversationId || job.agyConversationId || 'unbound',
-    agyConversationTitle: job.agyConversationTitle || '',
-    agyCallerKind: job.agyCallerKind || 'unbound',
-    agyCallerRole: job.agyCallerRole || '',
+    agyConversationId: rawConvId,
+    agyRootConversationId,
+    agyConversationTitle,
+    agyCallerKind,
+    agyCallerRole,
     error: job.error || null,
     errorCode: job.errorCode || null,
   };
@@ -5993,19 +6700,38 @@ function buildSessionSummary(binding, nativeRow) {
 
   const usage = aggregateTurnsUsage(turns);
 
+  const rawRootId = binding?.agyRootConversationId || binding?.agyConversationId || 'unbound';
+  const rawConvId = binding?.agyConversationId || rawRootId;
+  const rawTitle = binding?.agyConversationTitle || '';
+  const localMeta = resolveAgyLocalMetadata(rawConvId, {
+    hintRootId: rawRootId,
+    hintTitle: rawTitle,
+  });
+
+  const agyConversationId = rawConvId;
   const agyRootConversationId =
-    binding?.agyRootConversationId || binding?.agyConversationId || 'unbound';
-  const agyConversationId = binding?.agyConversationId || agyRootConversationId;
-  const agyConversationTitle = binding?.agyConversationTitle || '';
-  const resolvedCaller =
-    typeof binding?.agyCallerKind === 'string' && ALLOWED_CALLER_KINDS.has(binding.agyCallerKind)
-      ? {
-          callerKind: binding.agyCallerKind,
-          callerRole: sanitizeCallerRole(binding.agyCallerRole || ''),
-        }
-      : resolveAgyCallerInfo({ agyConversationId, agyRootConversationId });
-  const agyCallerKind = resolvedCaller.callerKind;
-  const agyCallerRole = resolvedCaller.callerRole;
+    localMeta.foundOnDisk && localMeta.rootConversationId
+      ? localMeta.rootConversationId
+      : rawRootId;
+  const agyConversationTitle = localMeta.liveTitleFound
+    ? localMeta.title
+    : rawTitle || localMeta.title || '';
+
+  const hasValidBindingCaller =
+    typeof binding?.agyCallerKind === 'string' && ALLOWED_CALLER_KINDS.has(binding.agyCallerKind);
+  let agyCallerKind;
+  let agyCallerRole;
+  if (localMeta.foundOnDisk) {
+    agyCallerKind = localMeta.callerKind;
+    agyCallerRole = localMeta.callerRole;
+  } else if (hasValidBindingCaller) {
+    agyCallerKind = binding.agyCallerKind;
+    agyCallerRole = sanitizeCallerRole(binding.agyCallerRole || '');
+  } else {
+    const resolvedCaller = resolveAgyCallerInfo({ agyConversationId, agyRootConversationId });
+    agyCallerKind = resolvedCaller.callerKind;
+    agyCallerRole = resolvedCaller.callerRole;
+  }
 
   const title =
     (binding?.title && String(binding.title).trim()) ||
@@ -6118,6 +6844,13 @@ export function getActiveDashboardState(currentConversationId) {
     typeof currentConversationId === 'string' && currentConversationId.trim()
       ? currentConversationId.trim()
       : null;
+  const currentMeta = normalizedCurrentId
+    ? resolveAgyLocalMetadata(normalizedCurrentId)
+    : null;
+  const normalizedCurrentRootId =
+    currentMeta?.foundOnDisk && currentMeta.rootConversationId
+      ? currentMeta.rootConversationId
+      : normalizedCurrentId;
 
   const bindings = loadAllBindings();
   const nativeRes = readNativeThreadsMap();
@@ -6171,7 +6904,8 @@ export function getActiveDashboardState(currentConversationId) {
     ? aliveSessions.filter(
         (s) =>
           s.agyRootConversationId === normalizedCurrentId ||
-          s.agyConversationId === normalizedCurrentId,
+          s.agyConversationId === normalizedCurrentId ||
+          (normalizedCurrentRootId && s.agyRootConversationId === normalizedCurrentRootId),
       )
     : [];
 
@@ -6186,12 +6920,20 @@ export function getActiveDashboardState(currentConversationId) {
     const groupId = s.agyRootConversationId || 'unbound';
     let group = groupMap.get(groupId);
     if (!group) {
+      const groupMeta =
+        groupId && groupId !== 'unbound' ? resolveAgyLocalMetadata(groupId) : null;
+      const liveGroupTitle = groupMeta?.liveTitleFound ? groupMeta.title : '';
       group = {
         agyConversationId: groupId,
         agyConversationTitle:
-          s.agyConversationTitle || (groupId === 'unbound' ? '未绑定对话' : groupId),
+          liveGroupTitle ||
+          s.agyConversationTitle ||
+          (groupId === 'unbound' ? '未绑定对话' : groupId),
         count: 0,
         runningCount: 0,
+        mainCount: 0,
+        subagentCount: 0,
+        swarmCount: 0,
         updatedAt: s.updatedAt,
         updatedAtMs: s.updatedAtMs,
         sessions: [],
@@ -6203,6 +6945,9 @@ export function getActiveDashboardState(currentConversationId) {
     }
     group.sessions.push(s);
     group.count = group.sessions.length;
+    if (s.agyCallerKind === 'swarm') group.swarmCount++;
+    else if (s.agyCallerKind === 'subagent') group.subagentCount++;
+    else if (s.agyCallerKind === 'main') group.mainCount++;
     if (s.running) group.runningCount++;
     if (s.updatedAtMs > group.updatedAtMs) {
       group.updatedAtMs = s.updatedAtMs;
@@ -7062,12 +7807,17 @@ export async function dispatchCodexRun(rawParams = {}) {
 
   const bin = requireCodexCliBinary();
   const agyMeta = await resolveAgyConversationMeta(agyConversationId);
+  const effectiveAgyConversationId =
+    agyMeta.conversationId && agyMeta.conversationId !== 'unbound'
+      ? agyMeta.conversationId
+      : agyConversationId || agyMeta.rootConversationId || 'unbound';
   const agyRootConversationId = agyMeta.rootConversationId || 'unbound';
   const agyCallerKind = agyMeta.callerKind || 'unbound';
   const agyCallerRole = agyMeta.callerRole || '';
+  // Prefer authoritative live Antigravity title over caller-supplied override so dashboard matches host sidebar
   const resolvedAgyTitle =
-    (typeof agyConversationTitle === 'string' && agyConversationTitle.trim()) ||
     agyMeta.title ||
+    (typeof agyConversationTitle === 'string' && agyConversationTitle.trim()) ||
     '';
 
   const effectiveTitle =
@@ -7090,7 +7840,7 @@ export async function dispatchCodexRun(rawParams = {}) {
     worktreeRoot: physicalWorktreeRoot,
     worktree,
     sandbox,
-    agyConversationId: agyConversationId || agyRootConversationId,
+    agyConversationId: effectiveAgyConversationId,
     agyRootConversationId,
     agyConversationTitle: resolvedAgyTitle,
     agyCallerKind,
@@ -7196,7 +7946,7 @@ export async function dispatchCodexRun(rawParams = {}) {
               model: model || '',
               effort: effort || '',
               worktree,
-              agyConversationId: agyConversationId || agyRootConversationId,
+              agyConversationId: effectiveAgyConversationId,
               agyRootConversationId,
               agyConversationTitle: resolvedAgyTitle,
               agyCallerKind,
@@ -7362,7 +8112,7 @@ export async function dispatchCodexRun(rawParams = {}) {
               sessionId,
               title: effectiveTitle,
               sandbox,
-              agyConversationId: agyConversationId || agyRootConversationId,
+              agyConversationId: effectiveAgyConversationId,
               agyRootConversationId,
               agyConversationTitle: resolvedAgyTitle,
               agyCallerKind,
@@ -7432,7 +8182,7 @@ export async function dispatchCodexRun(rawParams = {}) {
       persistJobEntry(entry, { allowOverwriteCancelled: finalStatus === 'cancelled' });
 
       const callerSnapshot = getCallerActiveSessionsSnapshot(
-        agyConversationId || agyRootConversationId,
+        effectiveAgyConversationId,
       );
       const result = {
         ok,

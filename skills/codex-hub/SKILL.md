@@ -71,3 +71,7 @@ codex_wait([jobA, jobC], mode: "any")                               -> jobA 完�
 codex_wait([jobA2, jobC], mode: "all")                              -> 两者完成, 审查 C 的 diff 并合入当前分支
 运行完整测试, 向用户汇报
 ```
+
+## `/swarm` Worker CLI 通道
+
+原生 `/swarm` worker 无法直接访问插件 MCP 时，可通过 `run_command` 调用 `node ~/.gemini/config/plugins/codex-hub/scripts/codex-ctl.mjs`（支持 `run` / `resume` / `wait` / `cancel` / `list` / `jobs` 及 `--wait-seconds`、`--json`），默认读取 `ANTIGRAVITY_CONVERSATION_ID` 并与 MCP 共用同一套准入锁、作业账本与来源识别。

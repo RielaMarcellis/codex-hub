@@ -4485,6 +4485,258 @@ async function main() {
         }
         return `--live isolated mock Dashboard server verified state.jobs, cancel-job 200, standalone jobs=[] & 403`;
       });
+
+      await runCheck(
+        '11.LocalAgyMeta',
+        'Offline local AGY metadata (SQLite + .pbtxt + brain/), binding self-heal & transcript parser',
+        async () => {
+          const { DatabaseSync } = await import('node:sqlite');
+          const tmpAgyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hub-agy-meta-'));
+          tempDirsToClean.push(tmpAgyDir);
+
+          const rootA = '11111111-2222-4333-8444-555555555555';
+          const subA = '22222222-2222-4333-8444-555555555555';
+          const swarmA = '33333333-2222-4333-8444-555555555555';
+          const convC = '44444444-2222-4333-8444-555555555555';
+
+          // Build local conversation_summaries.db
+          const db = new DatabaseSync(path.join(tmpAgyDir, 'conversation_summaries.db'));
+          try {
+            db.exec(`CREATE TABLE conversation_summaries (
+              conversation_id TEXT PRIMARY KEY,
+              title TEXT NOT NULL DEFAULT "",
+              parent_conversation_id TEXT NOT NULL DEFAULT "",
+              nesting_depth INTEGER NOT NULL DEFAULT 0,
+              agent_name TEXT NOT NULL DEFAULT "",
+              status TEXT NOT NULL DEFAULT "",
+              killed NUMERIC NOT NULL DEFAULT 0,
+              last_modified_time TEXT NOT NULL DEFAULT ""
+            )`);
+            const ins = db.prepare(
+              `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            );
+            ins.run(rootA, 'Real SQLite Title A', '', 0, '', 'CASCADE_RUN_STATUS_RUNNING', 0, '2026-12-07 02:00:00');
+            ins.run(subA, '', rootA, 1, 'self', 'CASCADE_RUN_STATUS_IDLE', 0, '2026-12-07 02:05:00');
+            ins.run(swarmA, '', rootA, 1, 'probe-a', 'CASCADE_RUN_STATUS_IDLE', 0, '2026-12-07 02:06:00');
+          } finally {
+            db.close();
+          }
+
+          // Build .pbtxt fallback for convC (no space after colon + escaped quote)
+          fs.mkdirSync(path.join(tmpAgyDir, 'annotations'), { recursive: true });
+          fs.writeFileSync(
+            path.join(tmpAgyDir, 'annotations', `${convC}.pbtxt`),
+            'title:"Pbtxt \\"Real\\" Title C"  pinned:true\n',
+            'utf8',
+          );
+
+          // Build brain/ swarm roster, subagent descriptor & transcript.jsonl
+          const rootSys = path.join(tmpAgyDir, 'brain', rootA, '.system_generated');
+          fs.mkdirSync(path.join(rootSys, 'swarm'), { recursive: true });
+          fs.mkdirSync(path.join(rootSys, 'subagents'), { recursive: true });
+          fs.writeFileSync(
+            path.join(rootSys, 'swarm', 'members.json'),
+            JSON.stringify({ members: { 'probe-a': { conversation_id: swarmA, role: 'worker', phase: 'RUNNING' } } }),
+            'utf8',
+          );
+          fs.writeFileSync(
+            path.join(rootSys, 'subagents', `${subA}.json`),
+            JSON.stringify({
+              conversationId: subA,
+              subagentDescriptor: { typeName: 'self', role: 'Subagent Probe' },
+              state: 'SUBAGENT_STATE_ALIVE',
+            }),
+            'utf8',
+          );
+          const subLogsDir = path.join(tmpAgyDir, 'brain', subA, '.system_generated', 'logs');
+          fs.mkdirSync(subLogsDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(subLogsDir, 'transcript.jsonl'),
+            [
+              JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-12-07T02:04:00Z', content: '<USER_REQUEST>\nSay 1\n</USER_REQUEST>' }),
+              JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-07T02:04:05Z', model: 'gemini', tool_calls: [{ name: 'call_mcp_tool', arguments: { ToolName: 'codex_run' } }] }),
+              JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', created_at: '2026-12-07T02:04:10Z', model: 'gemini', content: 'Done: 1' }),
+              JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'ERROR', error: 'Sample tool error' }),
+            ].join('\n') + '\n',
+            'utf8',
+          );
+
+          const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+          const prevAgyDir = process.env.CODEX_HUB_AGY_DATA_DIR;
+          const legacySid = '01a24f01-0000-7000-8000-000000000001';
+          try {
+            delete process.env.ANTIGRAVITY_LS_ADDRESS;
+            process.env.CODEX_HUB_AGY_DATA_DIR = tmpAgyDir;
+            lib.clearAgyLocalMetadataCache();
+
+            const subMeta = await lib.resolveAgyConversationMeta(subA);
+            assert.equal(subMeta.rootConversationId, rootA);
+            assert.equal(subMeta.callerKind, 'subagent');
+            assert.equal(subMeta.callerRole, 'Subagent Probe');
+            assert.equal(subMeta.title, 'Real SQLite Title A');
+
+            const swarmMeta = await lib.resolveAgyConversationMeta(swarmA);
+            assert.equal(swarmMeta.rootConversationId, rootA);
+            assert.equal(swarmMeta.callerKind, 'swarm');
+            assert.equal(swarmMeta.callerRole, 'probe-a');
+            assert.equal(swarmMeta.title, 'Real SQLite Title A');
+
+            const cMeta = await lib.resolveAgyConversationMeta(convC);
+            assert.equal(cMeta.callerKind, 'main');
+            assert.equal(cMeta.title, 'Pbtxt "Real" Title C');
+
+            // Legacy binding self-heal on Dashboard read (stale manual title + wrong rootId + missing callerKind)
+            lib.saveBindingAtomic({
+              sessionId: legacySid,
+              title: 'Legacy Subagent Binding',
+              cwd: REPO_ROOT,
+              sandbox: 'read-only',
+              agyConversationId: subA,
+              agyRootConversationId: subA,
+              agyConversationTitle: 'Stale Wrong Manual Title',
+              running: true,
+              runningPid: process.pid,
+              leaseExpiresAtMs: Date.now() + 60000,
+              archived: false,
+              deleted: false,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              turns: [],
+              filesTouched: [],
+            });
+
+            const state = lib.getActiveDashboardState(rootA);
+            const healedGroup = state.agyGroups.find((g) => g.agyConversationId === rootA);
+            assert.ok(healedGroup, 'expected legacy subagent binding to fold under rootA');
+            assert.equal(healedGroup.agyConversationTitle, 'Real SQLite Title A');
+            assert.equal(healedGroup.subagentCount, 1);
+            const healedSess = healedGroup.sessions.find((s) => s.sessionId === legacySid);
+            assert.ok(healedSess);
+            assert.equal(healedSess.agyCallerKind, 'subagent');
+            assert.equal(healedSess.agyCallerRole, 'Subagent Probe');
+            assert.ok(state.currentSessions.some((s) => s.sessionId === legacySid));
+
+            // Transcript parser + path traversal guard
+            const badTr = lib.getAgyConversationTranscript('../../evil');
+            assert.equal(badTr.ok, false);
+            assert.equal(badTr.status, 400);
+
+            const tr = lib.getAgyConversationTranscript(subA);
+            assert.equal(tr.ok, true);
+            assert.equal(tr.rootTitle, 'Real SQLite Title A');
+            assert.equal(tr.callerKind, 'subagent');
+            assert.equal(tr.callerRole, 'Subagent Probe');
+            assert.equal(tr.hasTranscript, true);
+            assert.equal(tr.entries.length, 4);
+            assert.equal(tr.entries[0].role, 'user');
+            assert.equal(tr.entries[0].text, 'Say 1');
+            assert.equal(tr.entries[1].role, 'tool');
+            assert.equal(tr.entries[2].role, 'assistant');
+            assert.equal(tr.entries[3].role, 'error');
+            assert.ok(tr.relatedConversations.some((r) => r.conversationId === rootA && r.callerKind === 'main'));
+            assert.ok(tr.relatedConversations.some((r) => r.conversationId === swarmA && r.callerKind === 'swarm' && r.callerRole === 'probe-a'));
+          } finally {
+            try { lib.deleteBindingFile(legacySid); } catch {}
+            if (prevLs !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+            if (prevAgyDir !== undefined) process.env.CODEX_HUB_AGY_DATA_DIR = prevAgyDir;
+            else delete process.env.CODEX_HUB_AGY_DATA_DIR;
+            lib.clearAgyLocalMetadataCache();
+          }
+          return `SQLite + .pbtxt + brain/ offline metadata, legacy binding self-heal & transcript parser verified`;
+        },
+      );
+
+      await runCheck(
+        '12.AgyConvApiAndCli',
+        'Dashboard /api/agy-conversation auth/validation, collapsible UI contracts & codex-ctl Swarm CLI flags',
+        async () => {
+          const validConv = '55555555-2222-4333-8444-555555555555';
+          const mockApi = {
+            getAgyConversationTranscript: (id) => {
+              if (id !== validConv) return { ok: false, status: 400, error: 'Invalid Antigravity conversation ID' };
+              return {
+                ok: true,
+                conversationId: validConv,
+                rootConversationId: validConv,
+                title: 'Mock AGY Conv',
+                rootTitle: 'Mock AGY Conv',
+                callerKind: 'main',
+                callerRole: '',
+                conversationUri: `conversation://${validConv}`,
+                hasTranscript: true,
+                entries: [{ stepIndex: 0, role: 'user', label: '用户', text: 'hello' }],
+                relatedConversations: [],
+              };
+            },
+          };
+          const standSrv = await dashMod.createDashboardServer({ port: 0, hostEnvToken: '', api: mockApi });
+          const authSrv = await dashMod.createDashboardServer({
+            port: 0,
+            hostEnvToken: 'agy-conv-api-secret',
+            api: mockApi,
+          });
+          try {
+            const rStand = await fetch(`${standSrv.origin}/api/agy-conversation?id=${validConv}`, {
+              headers: { 'X-Sidecar-Token': standSrv.token },
+            });
+            assert.equal(rStand.status, 403);
+            assert.equal((await rStand.json()).errorCode, 'ERR_HOST_AUTH_REQUIRED');
+
+            const rBad = await fetch(`${authSrv.origin}/api/agy-conversation?id=..%2Fevil`, {
+              headers: { 'X-Sidecar-Token': authSrv.token },
+            });
+            assert.equal(rBad.status, 400);
+
+            const rOk = await fetch(`${authSrv.origin}/api/agy-conversation?id=${validConv}`, {
+              headers: { 'X-Sidecar-Token': authSrv.token },
+            });
+            assert.equal(rOk.status, 200);
+            const jOk = await rOk.json();
+            assert.equal(jOk.ok, true);
+            assert.equal(jOk.title, 'Mock AGY Conv');
+            assert.equal(jOk.entries.length, 1);
+          } finally {
+            await standSrv.close();
+            await authSrv.close();
+          }
+
+          // codex-ctl CLI supports wait & --wait-seconds for /swarm workers
+          const helpOut = execFileSync(
+            process.execPath,
+            [path.join(REPO_ROOT, 'scripts', 'codex-ctl.mjs'), '--help'],
+            { encoding: 'utf8' },
+          );
+          assert.match(helpOut, /\bwait <jobId\.\.\.>/);
+          assert.match(helpOut, /--wait-seconds/);
+
+          const waitHelpOut = execFileSync(
+            process.execPath,
+            [path.join(REPO_ROOT, 'scripts', 'codex-ctl.mjs'), 'wait', '--help'],
+            { encoding: 'utf8' },
+          );
+          assert.match(waitHelpOut, /codex-ctl/);
+
+          // Verify Dashboard HTML contains collapsible accordion, pop-up unread notification, vivid caller badges, non-gray cache, and split AGY viewer
+          const html = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'dashboard', 'index.html'), 'utf8');
+          for (const token of [
+            'data-toggle-group',
+            'hidden="until-found"',
+            'detectCollapsedGroupCompletions',
+            'group-notif-pill',
+            'data-open-agy-conv',
+            '/api/agy-conversation?id=',
+            'agy-switcher',
+            '--ch-cache-low',
+            '--ch-cache-cold',
+            'id="i-swarm"',
+            'id="i-bot"',
+          ]) {
+            assert.ok(html.includes(token), `index.html missing expected feature token: ${token}`);
+          }
+
+          return `/api/agy-conversation (403/400/200), codex-ctl wait/--wait-seconds & Dashboard UI contracts verified`;
+        },
+      );
     } finally {
       for (const c of asyncSpawnedClients) {
         try { await c.stop(); } catch {}

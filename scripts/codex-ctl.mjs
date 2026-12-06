@@ -16,19 +16,22 @@ import {
   validateResumeParams,
   validateRunParams,
   validateSessionIdOnlyParams,
+  validateWaitParams,
+  waitCodexJobs,
 } from './lib-codex-native.mjs';
 
 function printHelp() {
-  console.log(`codex-ctl — Codex Hub CLI
+  console.log(`codex-ctl — Codex Hub CLI (also usable by /swarm workers via run_command)
 
 Usage:
   node scripts/codex-ctl.mjs doctor [--json]
   node scripts/codex-ctl.mjs list [--agy-conv <id>] [--scope all|current] [--json]
   node scripts/codex-ctl.mjs jobs [--all] [--agy-conv <id>] [--json]
+  node scripts/codex-ctl.mjs wait <jobId...> [--mode any|all] [--wait-seconds <0..120>] [--json]
   node scripts/codex-ctl.mjs cancel <jobId> [--json]
   node scripts/codex-ctl.mjs show <sessionId> [--json]
-  node scripts/codex-ctl.mjs run --cwd <dir> [--title <t>] [--sandbox read-only|workspace-write|danger-full-access] [--model <m>] [--effort low|medium|high|xhigh] [--worktree] [--agy-conv <id>] [--agy-title <t>] [--timeout <ms>] [--json] [--prompt-stdin | <prompt>]
-  node scripts/codex-ctl.mjs resume <sessionId> [--model <m>] [--effort low|medium|high|xhigh] [--timeout <ms>] [--json] [--prompt-stdin | <prompt>]
+  node scripts/codex-ctl.mjs run --cwd <dir> [--title <t>] [--sandbox read-only|workspace-write|danger-full-access] [--model <m>] [--effort low|medium|high|xhigh] [--worktree] [--agy-conv <id>] [--agy-title <t>] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
+  node scripts/codex-ctl.mjs resume <sessionId> [--model <m>] [--effort low|medium|high|xhigh] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
   node scripts/codex-ctl.mjs archive <sessionId> [--json]
   node scripts/codex-ctl.mjs delete <sessionId> [--json]
 `);
@@ -46,6 +49,10 @@ const COMMAND_FLAG_SPECS = {
   jobs: {
     bool: new Set(['all', 'json', 'help', 'h']),
     value: new Set(['agy-conv', 'agyConv']),
+  },
+  wait: {
+    bool: new Set(['json', 'help', 'h']),
+    value: new Set(['mode', 'wait-seconds', 'waitSeconds']),
   },
   cancel: {
     bool: new Set(['json', 'help', 'h']),
@@ -68,12 +75,14 @@ const COMMAND_FLAG_SPECS = {
       'agy-title',
       'agyTitle',
       'timeout',
+      'wait-seconds',
+      'waitSeconds',
       'prompt',
     ]),
   },
   resume: {
     bool: new Set(['json', 'prompt-stdin', 'help', 'h']),
-    value: new Set(['model', 'effort', 'timeout', 'prompt']),
+    value: new Set(['model', 'effort', 'timeout', 'wait-seconds', 'waitSeconds', 'prompt']),
   },
   archive: {
     bool: new Set(['json', 'help', 'h']),
@@ -159,6 +168,25 @@ function parseStrictTimeout(raw) {
     throw new Error(`Invalid --timeout value "${String(raw)}" (must be an integer in ms)`);
   }
   return Number.parseInt(raw.trim(), 10);
+}
+
+function parseStrictWaitSeconds(raw) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+    throw new Error(`Invalid --wait-seconds value "${String(raw)}" (must be an integer 0..120)`);
+  }
+  return Number.parseInt(raw.trim(), 10);
+}
+
+function resolveEffectiveAgyConvFlag(flags) {
+  const explicit = flags['agy-conv'] || flags.agyConv;
+  if (typeof explicit === 'string' && explicit.trim()) return explicit.trim();
+  const envConv =
+    typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
+    process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+      ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
+      : '';
+  return envConv || undefined;
 }
 
 async function readStdinBounded() {
@@ -365,10 +393,9 @@ async function main() {
       if (positional.length > 0) {
         throw new Error(`Unexpected positional arguments for list: ${positional.join(' ')}`);
       }
+      const effectiveAgyConv = resolveEffectiveAgyConvFlag(flags);
       const validated = validateListParams({
-        ...(flags['agy-conv'] || flags.agyConv
-          ? { agyConversationId: flags['agy-conv'] || flags.agyConv }
-          : {}),
+        ...(effectiveAgyConv ? { agyConversationId: effectiveAgyConv } : {}),
         ...(flags.scope !== undefined ? { scope: flags.scope } : {}),
       });
       const state = getActiveDashboardState(validated.agyConversationId);
@@ -407,6 +434,33 @@ async function main() {
       else console.log(formatJobs(jobs, includeAll));
       break;
     }
+    case 'wait': {
+      if (positional.length === 0) {
+        throw new Error('wait requires at least one <jobId>');
+      }
+      const rawWaitSeconds = flags['wait-seconds'] ?? flags.waitSeconds;
+      const validated = validateWaitParams({
+        jobIds: positional,
+        ...(flags.mode !== undefined ? { mode: flags.mode } : {}),
+        ...(rawWaitSeconds !== undefined
+          ? { waitSeconds: parseStrictWaitSeconds(rawWaitSeconds) }
+          : {}),
+      });
+      const res = await waitCodexJobs(validated);
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`Wait Result (timedOut=${Boolean(res.timedOut)}): ${res.jobs.length} job(s)`);
+        for (const j of res.jobs) {
+          console.log(
+            `  [${String(j.status || 'unknown').toUpperCase()}] ${j.jobId} session=${j.sessionId || 'none'}${j.error ? ` err=${j.error}` : ''}`,
+          );
+          if (j.finalMessage) console.log(`    ${String(j.finalMessage).slice(0, 200)}`);
+        }
+      }
+      process.exit(res.ok ? 0 : 1);
+      break;
+    }
     case 'cancel': {
       if (positional.length !== 1) {
         throw new Error('cancel requires exactly one <jobId>');
@@ -440,6 +494,8 @@ async function main() {
     }
     case 'run': {
       const prompt = await resolvePrompt(flags, positional);
+      const rawWaitSeconds = flags['wait-seconds'] ?? flags.waitSeconds;
+      const effectiveAgyConv = resolveEffectiveAgyConvFlag(flags);
       const rawRun = {
         cwd: flags.cwd,
         prompt,
@@ -448,25 +504,30 @@ async function main() {
         ...(flags.model !== undefined ? { model: flags.model } : {}),
         ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
         ...(flags.worktree !== undefined ? { worktree: flags.worktree } : {}),
-        ...(flags['agy-conv'] || flags.agyConv
-          ? { agyConversationId: flags['agy-conv'] || flags.agyConv }
-          : {}),
+        ...(effectiveAgyConv ? { agyConversationId: effectiveAgyConv } : {}),
         ...(flags['agy-title'] || flags.agyTitle
           ? { agyConversationTitle: flags['agy-title'] || flags.agyTitle }
           : {}),
         ...(flags.timeout !== undefined ? { timeoutMs: parseStrictTimeout(flags.timeout) } : {}),
+        ...(rawWaitSeconds !== undefined
+          ? { waitSeconds: parseStrictWaitSeconds(rawWaitSeconds) }
+          : {}),
       };
       const validated = validateRunParams(rawRun);
       const res = await dispatchCodexRun(validated);
       if (asJson) {
         console.log(JSON.stringify(res, null, 2));
+      } else if (res.ok && (res.status === 'starting' || res.status === 'running')) {
+        console.log(
+          `[${res.status.toUpperCase()}] jobId=${res.jobId} sessionId=${res.sessionId || 'pending'} title=${res.title || '-'}`,
+        );
       } else {
         const cacheStr =
           res.usage && typeof res.usage.cacheHitRate === 'number'
             ? `${res.usage.cacheHitRate}%`
             : 'unknown';
         console.log(
-          `[${res.ok ? 'OK' : 'FAILED'}] sessionId=${res.sessionId || 'none'} (${res.durationMs}ms, cache=${cacheStr}, files=${res.filesChanged?.length || 0})`,
+          `[${res.ok ? 'OK' : 'FAILED'}] sessionId=${res.sessionId || 'none'} jobId=${res.jobId || '-'} (${res.durationMs ?? 0}ms, cache=${cacheStr}, files=${res.filesChanged?.length || 0})`,
         );
         if (res.finalMessage) console.log(res.finalMessage);
         if (res.error) console.error(`Error: ${res.error}`);
@@ -480,24 +541,32 @@ async function main() {
         throw new Error('resume requires <sessionId>');
       }
       const prompt = await resolvePrompt(flags, positional.slice(1));
+      const rawWaitSeconds = flags['wait-seconds'] ?? flags.waitSeconds;
       const rawResume = {
         sessionId,
         prompt,
         ...(flags.model !== undefined ? { model: flags.model } : {}),
         ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
         ...(flags.timeout !== undefined ? { timeoutMs: parseStrictTimeout(flags.timeout) } : {}),
+        ...(rawWaitSeconds !== undefined
+          ? { waitSeconds: parseStrictWaitSeconds(rawWaitSeconds) }
+          : {}),
       };
       const validated = validateResumeParams(rawResume);
       const res = await dispatchCodexResume(validated);
       if (asJson) {
         console.log(JSON.stringify(res, null, 2));
+      } else if (res.ok && (res.status === 'starting' || res.status === 'running')) {
+        console.log(
+          `[${res.status.toUpperCase()}] jobId=${res.jobId} sessionId=${res.sessionId || sessionId}`,
+        );
       } else {
         const cacheStr =
           res.usage && typeof res.usage.cacheHitRate === 'number'
             ? `${res.usage.cacheHitRate}%`
             : 'unknown';
         console.log(
-          `[${res.ok ? 'OK' : 'FAILED'}] sessionId=${res.sessionId} (${res.durationMs}ms, cache=${cacheStr}, files=${res.filesChanged?.length || 0})`,
+          `[${res.ok ? 'OK' : 'FAILED'}] sessionId=${res.sessionId} jobId=${res.jobId || '-'} (${res.durationMs ?? 0}ms, cache=${cacheStr}, files=${res.filesChanged?.length || 0})`,
         );
         if (res.finalMessage) console.log(res.finalMessage);
         if (res.error) console.error(`Error: ${res.error}`);
