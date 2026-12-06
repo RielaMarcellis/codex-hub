@@ -3510,7 +3510,8 @@ async function main() {
           assert.equal(j4.data.errorCode, 'ERR_SLOTS_FULL');
           assert.equal(j4.data.conflictingJobs.length, 3);
 
-          // Active session guards: ERR_SESSION_BUSY on resume, ERR_SESSION_HAS_ACTIVE_JOB on archive & delete
+          // Active session guards:
+          // #13: When all 3 slots are full AND target session is busy, ERR_SLOTS_FULL takes priority!
           const { sessionId: activeSid } = JSON.parse(fs.readFileSync(readyW, 'utf8'));
           assert.ok(
             await waitForCondition(async () => {
@@ -3519,12 +3520,31 @@ async function main() {
             }, 5000, 30),
           );
 
+          const fullAndBusyResume = await mcp2.callTool('codex_resume', {
+            sessionId: activeSid,
+            prompt: 'should hit slots full first',
+          });
+          assert.equal(fullAndBusyResume.raw.isError, true);
+          assert.equal(fullAndBusyResume.data.errorCode, 'ERR_SLOTS_FULL');
+          assert.equal(fullAndBusyResume.data.conflictingJobs.length, 3);
+
+          // Free 1 slot (release read-only job) so slots < 3, THEN resuming activeSid MUST return ERR_SESSION_BUSY!
+          fs.writeFileSync(relRo, 'go', 'utf8');
+          const roDone = await mcp1.callTool('codex_wait', {
+            jobIds: [jRo.data.jobId],
+            mode: 'all',
+            waitSeconds: 10,
+          });
+          assert.equal(roDone.data.jobs[0].status, 'completed');
+
           const busyResume = await mcp2.callTool('codex_resume', {
             sessionId: activeSid,
-            prompt: 'should be blocked',
+            prompt: 'should be blocked by session busy',
           });
           assert.equal(busyResume.raw.isError, true);
           assert.equal(busyResume.data.errorCode, 'ERR_SESSION_BUSY');
+          assert.equal(busyResume.data.conflictingJobs.length, 1);
+          assert.equal(busyResume.data.conflictingJobs[0].jobId, jW.data.jobId);
 
           const activeArchive = await mcp2.callTool('codex_archive', { sessionId: activeSid });
           assert.equal(activeArchive.raw.isError, true);
@@ -3536,12 +3556,11 @@ async function main() {
           assert.equal(activeDelete.data.errorCode, 'ERR_SESSION_HAS_ACTIVE_JOB');
           assert.ok(activeDelete.data.conflictingJobs.some((j) => j.jobId === jW.data.jobId));
 
-          // Release all 3 jobs
+          // Release remaining 2 jobs
           fs.writeFileSync(relW, 'go', 'utf8');
-          fs.writeFileSync(relRo, 'go', 'utf8');
           fs.writeFileSync(relWt, 'go', 'utf8');
           const all3Done = await mcp1.callTool('codex_wait', {
-            jobIds: [jW.data.jobId, jRo.data.jobId, jWt.data.jobId],
+            jobIds: [jW.data.jobId, jWt.data.jobId],
             mode: 'all',
             waitSeconds: 10,
           });
@@ -4735,6 +4754,307 @@ async function main() {
           }
 
           return `/api/agy-conversation (403/400/200), codex-ctl wait/--wait-seconds & Dashboard UI contracts verified`;
+        },
+      );
+
+      await runCheck(
+        '13.AdversarialHardening',
+        'Fault-injection hardening: 3-state identity, kill verify (Win+POSIX), remote cancel, strict ledger, maint guard, Git probe, async snap, mem GC & attribution',
+        async () => {
+          const jobsDir = path.join(ISOLATED_DATA_DIR, 'jobs');
+          fs.mkdirSync(jobsDir, { recursive: true });
+          const cleanupFiles = [];
+          try {
+            // (#1) 3-state identity: live owner + empty startTime lookup MUST NOT transition to orphaned/lost
+            assert.equal(
+              lib.evaluateProcessIdentity(4242, 'winft:100', new Map(), { isPidAlive: () => true }),
+              'unverified',
+            );
+            assert.equal(
+              lib.evaluateProcessIdentity(4242, 'winft:100', new Map([[4242, 'winft:100']]), { isPidAlive: () => true }),
+              'matched',
+            );
+            assert.equal(
+              lib.evaluateProcessIdentity(4242, 'winft:100', new Map([[4242, 'winft:200']]), { isPidAlive: () => true }),
+              'mismatched',
+            );
+            assert.equal(
+              lib.evaluateProcessIdentity(4242, 'winft:100', new Map(), { isPidAlive: () => false }),
+              'dead',
+            );
+
+            const jUnvOwner = 'job_adv_unverified_owner_1';
+            const jUnvOwnerPath = path.join(jobsDir, `${jUnvOwner}.json`);
+            cleanupFiles.push(jUnvOwnerPath);
+            fs.writeFileSync(
+              jUnvOwnerPath,
+              JSON.stringify({
+                jobId: jUnvOwner,
+                status: 'running',
+                title: 'unverified-owner',
+                cwd: REPO_ROOT,
+                worktreeRoot: REPO_ROOT,
+                sandbox: 'workspace-write',
+                isWriter: true,
+                pid: 88881,
+                pidStartTime: 'winft:1000',
+                ownerPid: 77771,
+                ownerStartTime: 'winft:900',
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                revision: 3,
+              }),
+              'utf8',
+            );
+            const recUnv = lib.reconcileActiveJobs({
+              cleanupExpired: false,
+              onlyJobIds: [jUnvOwner],
+              isPidAlive: (p) => p === 77771 || p === 88881,
+              getProcessStartTimes: () => new Map(), // simulate PowerShell lookup timeout!
+            });
+            assert.equal(recUnv.activeJobs.length, 1);
+            assert.equal(recUnv.activeJobs[0].status, 'running');
+            assert.equal(JSON.parse(fs.readFileSync(jUnvOwnerPath, 'utf8')).revision, 3);
+            fs.rmSync(jUnvOwnerPath, { force: true });
+
+            // (#2) Dead owner + live child with pidStartTime: null -> orphaned (NO ±30s backfill!)
+            const jNoStart = 'job_adv_no_start_1';
+            const jNoStartPath = path.join(jobsDir, `${jNoStart}.json`);
+            cleanupFiles.push(jNoStartPath);
+            fs.writeFileSync(
+              jNoStartPath,
+              JSON.stringify({
+                jobId: jNoStart,
+                status: 'running',
+                title: 'no-pid-start-time',
+                cwd: REPO_ROOT,
+                worktreeRoot: REPO_ROOT,
+                sandbox: 'workspace-write',
+                isWriter: true,
+                pid: 88882,
+                pidStartTime: null,
+                ownerPid: 77772,
+                ownerStartTime: 'winft:900',
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                revision: 1,
+              }),
+              'utf8',
+            );
+            const recNoStart = lib.reconcileActiveJobs({
+              cleanupExpired: false,
+              onlyJobIds: [jNoStart],
+              isPidAlive: (p) => p === 88882, // owner 77772 dead, child 88882 alive
+              getProcessStartTimes: () => new Map([[88882, `winft:${BigInt(Date.now()) * 10000n + 116444736000000000n}`]]),
+            });
+            assert.equal(recNoStart.activeJobs.length, 1);
+            assert.equal(recNoStart.activeJobs[0].status, 'orphaned');
+            const noStartDisk = JSON.parse(fs.readFileSync(jNoStartPath, 'utf8'));
+            assert.equal(noStartDisk.pidStartTime, null, 'MUST NOT backfill pidStartTime via ±30s heuristic');
+            assert.equal(noStartDisk.identityUnverified, true);
+            fs.rmSync(jNoStartPath, { force: true });
+
+            // (#3) Windows killProcessTreeByPid verification: failure + alive -> ERR_KILL_UNVERIFIED; taskkill fail + root-only exit -> ERR_KILL_TREE_UNVERIFIED
+            const winStillAlive = lib.killProcessTreeByPid(91001, 'winft:555', {
+              platform: 'win32',
+              isPidAlive: () => true,
+              getProcessStartTime: () => 'winft:555',
+              spawnSync: () => ({ status: 1, error: null }),
+              processKill: () => {},
+              sleepSync: () => {},
+              winWaitMs: 1,
+              winFallbackWaitMs: 1,
+            });
+            assert.equal(winStillAlive.ok, false);
+            assert.equal(winStillAlive.errorCode, 'ERR_KILL_UNVERIFIED');
+
+            let rootAliveFlag = true;
+            const winRootOnly = lib.killProcessTreeByPid(91002, 'winft:556', {
+              platform: 'win32',
+              isPidAlive: () => rootAliveFlag,
+              getProcessStartTime: () => 'winft:556',
+              spawnSync: () => ({ status: 1, error: new Error('access denied') }),
+              processKill: () => {
+                rootAliveFlag = false;
+              },
+              sleepSync: () => {},
+              winWaitMs: 1,
+              winFallbackWaitMs: 1,
+            });
+            assert.equal(winRootOnly.ok, false);
+            assert.equal(winRootOnly.rootExitedOnly, true);
+            assert.equal(winRootOnly.errorCode, 'ERR_KILL_TREE_UNVERIFIED');
+
+            // (#9) POSIX killProcessTreeByPid checks whole process group (-pid), escalating SIGKILL when leader exited but descendant stayed alive
+            let groupAlive = true;
+            const posixSignals = [];
+            const posixRes = lib.killProcessTreeByPid(91003, 'posix:Mon Dec  7 00:00:00 2026', {
+              platform: 'linux',
+              isPidAlive: () => posixSignals.length === 0, // leader exits immediately after SIGTERM
+              isProcessGroupAlive: () => groupAlive,
+              getProcessStartTime: () => 'posix:Mon Dec  7 00:00:00 2026',
+              processKill: (target, sig) => {
+                posixSignals.push(`${target}:${sig}`);
+                if (target === -91003 && sig === 'SIGKILL') groupAlive = false;
+              },
+              sleepSync: () => {},
+              posixTermWaitMs: 1,
+              posixKillWaitMs: 1,
+            });
+            assert.equal(posixRes.ok, true);
+            assert.ok(posixSignals.includes('-91003:SIGTERM'));
+            assert.ok(posixSignals.includes('-91003:SIGKILL'), 'POSIX MUST escalate SIGKILL to -pid when descendant survives leader');
+
+            // (#5) Remote cancel on starting job (pid: null) with live unresponsive owner -> records cancelRequestedAt, returns ERR_CANCEL_PENDING (does NOT release lock!)
+            const jStartRemote = 'job_adv_remote_starting_1';
+            const jStartRemotePath = path.join(jobsDir, `${jStartRemote}.json`);
+            cleanupFiles.push(jStartRemotePath);
+            fs.writeFileSync(
+              jStartRemotePath,
+              JSON.stringify({
+                jobId: jStartRemote,
+                status: 'starting',
+                title: 'remote-starting',
+                cwd: REPO_ROOT,
+                worktreeRoot: REPO_ROOT,
+                sandbox: 'workspace-write',
+                isWriter: true,
+                pid: null,
+                pidStartTime: null,
+                ownerPid: 77773,
+                ownerStartTime: 'winft:777',
+                startedAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+                revision: 1,
+              }),
+              'utf8',
+            );
+            const pendingCancel = await lib.cancelCodexJob(jStartRemote, {
+              isPidAlive: (p) => p === 77773,
+              getProcessStartTimes: () => new Map([[77773, 'winft:777']]),
+              remoteCancelWaitMs: 150,
+            });
+            assert.equal(pendingCancel.ok, false);
+            assert.equal(pendingCancel.errorCode, 'ERR_CANCEL_PENDING');
+            const afterPendingDisk = JSON.parse(fs.readFileSync(jStartRemotePath, 'utf8'));
+            assert.equal(afterPendingDisk.status, 'starting', 'Remote cancel MUST NOT forge cancelled while owner is alive');
+            assert.ok(afterPendingDisk.cancelRequestedAt, 'Remote cancel MUST persist cancelRequestedAt');
+            fs.rmSync(jStartRemotePath, { force: true });
+
+            // (#6) Strict ledger read refuses admission on corrupt job JSON
+            const corruptPath = path.join(jobsDir, 'job_adv_corrupt_1.json');
+            cleanupFiles.push(corruptPath);
+            fs.writeFileSync(corruptPath, '{corrupt json', 'utf8');
+            let threwStrict = false;
+            try {
+              lib.loadAllJobsStrict();
+            } catch (e) {
+              threwStrict = e?.code === 'ERR_LEDGER_UNREADABLE';
+            }
+            assert.equal(threwStrict, true, 'loadAllJobsStrict MUST throw ERR_LEDGER_UNREADABLE on corrupt job file');
+            fs.rmSync(corruptPath, { force: true });
+
+            // (#7) SQLite OS admission mutex works and initializes .admission.sqlite
+            const mutexVal = lib.withAdmissionLock(() => 'os-mutex-ok');
+            assert.equal(mutexVal, 'os-mutex-ok');
+            assert.ok(fs.existsSync(lib.ADMISSION_DB_PATH), 'Expected OS-locked .admission.sqlite to exist');
+
+            // (#8) Session maintenance marker blocks concurrent resume while archive/delete is active
+            const maintSid = '01a24f09-0000-7000-8000-000000000009';
+            const maintFile = path.join(jobsDir, `.maint-${maintSid}.json`);
+            cleanupFiles.push(maintFile);
+            lib.saveBindingAtomic({
+              sessionId: maintSid,
+              title: 'maint-guarded',
+              cwd: REPO_ROOT,
+              sandbox: 'read-only',
+              running: false,
+              archived: false,
+              deleted: false,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              turns: [],
+              filesTouched: [],
+            });
+            fs.writeFileSync(
+              maintFile,
+              JSON.stringify({
+                maintId: 'maint_test_1',
+                sessionId: maintSid,
+                action: 'delete',
+                ownerPid: process.pid,
+                ownerStartTime: lib.getCurrentProcessStartTime(),
+                startedAt: new Date().toISOString(),
+              }),
+              'utf8',
+            );
+            const blockedResume = await lib.dispatchCodexResume({
+              sessionId: maintSid,
+              prompt: 'should be blocked by delete maintenance',
+            });
+            assert.equal(blockedResume.ok, false);
+            assert.equal(blockedResume.errorCode, 'ERR_SESSION_BUSY');
+            fs.rmSync(maintFile, { force: true });
+            lib.deleteBindingFile(maintSid);
+
+            // (#10) Git root probe distinguishes confirmed non-git from probe failure
+            const nonGitRes = lib.resolvePhysicalWorktreeRootDetailed(REPO_ROOT, {
+              runGitSync: () => ({ ok: false, stdout: '', stderr: 'fatal: not a git repository', exitCode: 128, errorCode: null }),
+            });
+            assert.equal(nonGitRes.ok, true);
+            assert.equal(nonGitRes.status, 'not-git');
+
+            const probeErrRes = lib.resolvePhysicalWorktreeRootDetailed(REPO_ROOT, {
+              runGitSync: () => ({ ok: false, stdout: '', stderr: 'ETIMEDOUT', exitCode: null, errorCode: 'ETIMEDOUT' }),
+            });
+            assert.equal(probeErrRes.ok, false);
+            assert.equal(probeErrRes.errorCode, 'ERR_GIT_ROOT_PROBE_FAILED');
+
+            // (#11 + #12) Slow async before-snapshot does NOT block waitSeconds:0, and terminal job evicted from memory once cleaned externally
+            const slowRunStart = Date.now();
+            const slowRes = await lib.dispatchCodexRun(
+              {
+                cwd: REPO_ROOT,
+                sandbox: 'read-only',
+                title: 'async-slow-snap-test',
+                waitSeconds: 0,
+                prompt: 'noop',
+              },
+              {
+                captureBeforeSnapshot: async () => {
+                  await new Promise((r) => setTimeout(r, 350));
+                  throw new Error('intentional-post-snapshot-abort');
+                },
+              },
+            );
+            const slowElapsed = Date.now() - slowRunStart;
+            assert.equal(slowRes.ok, true);
+            assert.ok(slowRes.jobId);
+            assert.ok(slowElapsed < 280, `waitSeconds:0 MUST return before slow 350ms snapshot finishes (took ${slowElapsed}ms)`);
+            const slowWait = await lib.waitCodexJobs({ jobIds: [slowRes.jobId], waitSeconds: 5 });
+            assert.equal(slowWait.jobs[0].status, 'failed');
+            // Remove persisted terminal file externally (#12): waitCodexJobs MUST report ERR_JOB_NOT_FOUND (no ghost memory!)
+            const slowJobPath = path.join(jobsDir, `${slowRes.jobId}.json`);
+            fs.rmSync(slowJobPath, { force: true });
+            const ghostCheck = await lib.waitCodexJobs({ jobIds: [slowRes.jobId], waitSeconds: 0 });
+            assert.equal(ghostCheck.jobs[0].errorCode, 'ERR_JOB_NOT_FOUND');
+
+            // (#14) No file_change event + empty snapshot changes -> attribution === 'snapshot' even when sawJsonlEvents is true
+            const attrClean = lib.attributeTurnFileChanges({
+              effectiveCwd: REPO_ROOT,
+              gitRoot: REPO_ROOT,
+              eventChanges: [],
+              snapshotChanges: [],
+              sawFileChangeEvent: false,
+              sawJsonlEvents: true,
+            });
+            assert.equal(attrClean.attribution, 'snapshot');
+          } finally {
+            for (const p of cleanupFiles) {
+              try { fs.rmSync(p, { force: true }); } catch {}
+            }
+          }
+          return `all 14 adversarial hardening paths verified (3-state identity, Win+POSIX kill verify, remote cancel pending, strict ledger, SQLite mutex, maint guard, Git probe, non-blocking snap, mem GC & attribution)`;
         },
       );
     } finally {

@@ -23,6 +23,7 @@ export const LOCKS_DIR = path.join(BINDINGS_DIR, '.locks');
 export const TOMBSTONES_DIR = path.join(BINDINGS_DIR, '.tombstones');
 export const JOBS_DIR = path.join(DATA_DIR, 'jobs');
 export const ADMISSION_LOCK_PATH = path.join(JOBS_DIR, '.admission.lock');
+export const ADMISSION_DB_PATH = path.join(JOBS_DIR, '.admission.sqlite');
 export const CODEX_HOME = process.env.CODEX_HOME
   ? path.resolve(process.env.CODEX_HOME)
   : path.join(os.homedir(), '.codex');
@@ -1166,9 +1167,48 @@ export function warmCurrentProcessStartTime() {
   ensureCurrentProcessStartTimeAsync().catch(() => {});
 }
 
+function isProcessGroupAlive(pgid, killFn = process.kill) {
+  if (!Number.isSafeInteger(pgid) || pgid <= 0) return false;
+  try {
+    killFn(-pgid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+/**
+ * Three-state OS process identity verification (never treats lookup failures as process exit!):
+ * - 'dead': PID invalid or OS confirms PID is not alive (ESRCH).
+ * - 'matched': PID is alive AND actual OS start time matches expectedStartTime.
+ * - 'mismatched': PID is alive AND actual OS start time definitively differs (PID reused -> target exited).
+ * - 'unverified': PID is alive, but expectedStartTime is missing or OS start-time lookup failed/timed out.
+ */
+export function evaluateProcessIdentity(pid, expectedStartTime, startTimesMap, options = {}) {
+  const numericPid = Number(pid);
+  if (!Number.isSafeInteger(numericPid) || numericPid <= 0) return 'dead';
+  const checkAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive : isPidAlive;
+  if (!checkAlive(numericPid)) return 'dead';
+
+  const normalizedExpected = normalizeStartTimeToken(expectedStartTime);
+  if (!normalizedExpected) return 'unverified';
+
+  const actual =
+    startTimesMap && typeof startTimesMap.get === 'function'
+      ? startTimesMap.get(numericPid) || null
+      : null;
+  if (!actual) {
+    // Re-check liveness: if process exited right before lookup -> 'dead'; if STILL alive -> 'unverified'!
+    return checkAlive(numericPid) ? 'unverified' : 'dead';
+  }
+  return startTimesMatch(actual, normalizedExpected) ? 'matched' : 'mismatched';
+}
+
 /**
  * Terminates a process tree by PID AFTER strictly verifying its OS start time
- * matches `expectedStartTime`, preventing accidental kills after PID reuse.
+ * matches `expectedStartTime`, preventing accidental kills after PID reuse, AND
+ * verifying that termination actually succeeded before reporting `killed: true`.
  */
 export function killProcessTreeByPid(pid, expectedStartTime, options = {}) {
   const numericPid = Number(pid);
@@ -1195,7 +1235,15 @@ export function killProcessTreeByPid(pid, expectedStartTime, options = {}) {
     };
   }
 
+  const targetPlatform = typeof options.platform === 'string' ? options.platform : process.platform;
   const checkAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive : isPidAlive;
+  const killFn = typeof options.processKill === 'function' ? options.processKill : process.kill;
+  const checkGroupAlive =
+    typeof options.isProcessGroupAlive === 'function'
+      ? options.isProcessGroupAlive
+      : (pgid) => isProcessGroupAlive(pgid, killFn);
+  const spawnSyncFn = typeof options.spawnSync === 'function' ? options.spawnSync : spawnSync;
+  const sleepFn = typeof options.sleepSync === 'function' ? options.sleepSync : sleepSyncMs;
   const getStartTimeFn =
     typeof options.getProcessStartTime === 'function'
       ? options.getProcessStartTime
@@ -1243,10 +1291,11 @@ export function killProcessTreeByPid(pid, expectedStartTime, options = {}) {
     };
   }
 
-  if (process.platform === 'win32') {
+  if (targetPlatform === 'win32') {
     const taskkill = getTrustedWindowsSystemTool(['System32', 'taskkill.exe']);
+    let tkRes = { status: null, error: null };
     try {
-      spawnSync(
+      tkRes = spawnSyncFn(
         safeFileExists(taskkill) ? taskkill : 'taskkill.exe',
         ['/F', '/T', '/PID', String(numericPid)],
         {
@@ -1255,27 +1304,64 @@ export function killProcessTreeByPid(pid, expectedStartTime, options = {}) {
           shell: false,
           stdio: 'ignore',
         },
-      );
-    } catch {
-      // fallback below
+      ) || { status: null, error: new Error('taskkill returned empty result') };
+    } catch (err) {
+      tkRes = { status: null, error: err };
     }
 
-    if (checkAlive(numericPid)) {
-      // Re-verify start time before direct fallback kill
+    // taskkill exit 0 = terminated tree; exit 128 = process not found (exited concurrently)
+    const tkTreeConfirmed =
+      !tkRes.error && (tkRes.status === 0 || tkRes.status === 128);
+
+    const waitDeadline = Date.now() + (Number(options.winWaitMs) || 800);
+    while (Date.now() < waitDeadline && checkAlive(numericPid)) {
+      sleepFn(30);
+    }
+
+    let rootStillAlive = checkAlive(numericPid);
+    if (rootStillAlive) {
+      // Re-verify start time before attempting direct root fallback kill
       const recheck = getStartTimeFn(numericPid);
       if (recheck && startTimesMatch(recheck, normalizedExpected)) {
         try {
-          process.kill(numericPid, 'SIGKILL');
+          killFn(numericPid, 'SIGKILL');
         } catch {
-          // ignore
+          // handled by post-check below
         }
+        const fbDeadline = Date.now() + (Number(options.winFallbackWaitMs) || 400);
+        while (Date.now() < fbDeadline && checkAlive(numericPid)) {
+          sleepFn(30);
+        }
+        rootStillAlive = checkAlive(numericPid);
+      } else if (recheck && !startTimesMatch(recheck, normalizedExpected)) {
+        // PID was reused after original process exited
+        rootStillAlive = false;
       }
     }
 
-    const waitDeadline = Date.now() + 800;
-    while (Date.now() < waitDeadline && checkAlive(numericPid)) {
-      sleepSyncMs(30);
+    if (rootStillAlive) {
+      return {
+        ok: false,
+        pid: numericPid,
+        killed: false,
+        alreadyExited: false,
+        errorCode: 'ERR_KILL_UNVERIFIED',
+        error: `Failed to confirm termination of Windows PID ${numericPid} (taskkill status=${tkRes.status}, error=${tkRes.error?.message || 'none'}).`,
+      };
     }
+
+    if (!tkTreeConfirmed) {
+      return {
+        ok: false,
+        pid: numericPid,
+        killed: false,
+        alreadyExited: false,
+        rootExitedOnly: true,
+        errorCode: 'ERR_KILL_TREE_UNVERIFIED',
+        error: `Root PID ${numericPid} exited, but Windows taskkill /T did not confirm descendant termination (status=${tkRes.status}, error=${tkRes.error?.message || 'none'}).`,
+      };
+    }
+
     return {
       ok: true,
       pid: numericPid,
@@ -1284,39 +1370,96 @@ export function killProcessTreeByPid(pid, expectedStartTime, options = {}) {
     };
   }
 
-  // POSIX: mirror killProcessTree detached process-group signaling
+  // POSIX: mirror killProcessTree detached process-group signaling AND verify whole process group exits
+  let usedProcessGroup = true;
   try {
-    process.kill(-numericPid, 'SIGTERM');
-  } catch {
-    try {
-      process.kill(numericPid, 'SIGTERM');
-    } catch {
-      // ignore
-    }
-  }
-
-  const termDeadline = Date.now() + 1500;
-  while (Date.now() < termDeadline && checkAlive(numericPid)) {
-    sleepSyncMs(40);
-  }
-
-  if (checkAlive(numericPid)) {
-    const recheck = getStartTimeFn(numericPid);
-    if (recheck && startTimesMatch(recheck, normalizedExpected)) {
+    killFn(-numericPid, 'SIGTERM');
+  } catch (err) {
+    if (err && err.code === 'ESRCH') {
+      usedProcessGroup = false;
       try {
-        process.kill(-numericPid, 'SIGKILL');
-      } catch {
-        try {
-          process.kill(numericPid, 'SIGKILL');
-        } catch {
-          // ignore
+        killFn(numericPid, 'SIGTERM');
+      } catch (innerErr) {
+        if (innerErr && innerErr.code !== 'ESRCH') {
+          return {
+            ok: false,
+            pid: numericPid,
+            killed: false,
+            alreadyExited: false,
+            errorCode: 'ERR_KILL_UNVERIFIED',
+            error: `SIGTERM failed for PID ${numericPid}: ${innerErr.message || String(innerErr)}`,
+          };
         }
       }
-      const killDeadline = Date.now() + 500;
-      while (Date.now() < killDeadline && checkAlive(numericPid)) {
-        sleepSyncMs(30);
+    } else {
+      return {
+        ok: false,
+        pid: numericPid,
+        killed: false,
+        alreadyExited: false,
+        errorCode: 'ERR_KILL_UNVERIFIED',
+        error: `SIGTERM failed for process group -${numericPid}: ${err?.message || String(err)}`,
+      };
+    }
+  }
+
+  const isTargetStillAlive = () =>
+    usedProcessGroup ? checkGroupAlive(numericPid) || checkAlive(numericPid) : checkAlive(numericPid);
+
+  const termDeadline = Date.now() + (Number(options.posixTermWaitMs) || 1500);
+  while (Date.now() < termDeadline && isTargetStillAlive()) {
+    sleepFn(40);
+  }
+
+  if (isTargetStillAlive()) {
+    // If root leader is still alive, re-verify its start time before SIGKILL
+    const rootAliveNow = checkAlive(numericPid);
+    let safeToKill = true;
+    if (rootAliveNow) {
+      const recheck = getStartTimeFn(numericPid);
+      if (!recheck) {
+        return {
+          ok: false,
+          pid: numericPid,
+          killed: false,
+          alreadyExited: false,
+          errorCode: 'ERR_START_TIME_UNAVAILABLE',
+          error: `Unable to re-verify start time for PID ${numericPid} before SIGKILL.`,
+        };
+      }
+      if (!startTimesMatch(recheck, normalizedExpected)) {
+        safeToKill = false;
       }
     }
+
+    if (safeToKill) {
+      try {
+        killFn(usedProcessGroup ? -numericPid : numericPid, 'SIGKILL');
+      } catch (err) {
+        if (usedProcessGroup && err && err.code === 'ESRCH' && checkAlive(numericPid)) {
+          try {
+            killFn(numericPid, 'SIGKILL');
+          } catch {
+            // checked below
+          }
+        }
+      }
+      const killDeadline = Date.now() + (Number(options.posixKillWaitMs) || 500);
+      while (Date.now() < killDeadline && isTargetStillAlive()) {
+        sleepFn(30);
+      }
+    }
+  }
+
+  if (isTargetStillAlive()) {
+    return {
+      ok: false,
+      pid: numericPid,
+      killed: false,
+      alreadyExited: false,
+      errorCode: 'ERR_KILL_UNVERIFIED',
+      error: `Failed to confirm process${usedProcessGroup ? ' group' : ''} exit for PID ${numericPid}.`,
+    };
   }
 
   return {
@@ -4780,12 +4923,81 @@ export function withSessionLock(sessionId, fn, { timeoutMs = 10000, lockTtlMs = 
   });
 }
 
-function withAdmissionLock(fn, { timeoutMs = 10000, lockTtlMs = 30000 } = {}) {
-  return withFileLock(ADMISSION_LOCK_PATH, fn, {
-    timeoutMs,
-    lockTtlMs,
-    label: 'admission lock',
-  });
+let admissionLockDepth = 0;
+
+function withSqliteMutex(dbPath, fn, { timeoutMs = 10000, label = 'admission lock' } = {}) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const db = new DatabaseSync(dbPath, { timeout: Math.min(timeoutMs, 1500) });
+  let inTx = false;
+  try {
+    while (true) {
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+        break;
+      } catch (err) {
+        const msg = String(err?.message || '');
+        const isBusy =
+          err?.code === 'ERR_SQLITE_ERROR' ||
+          /locked|busy/i.test(msg);
+        if (isBusy && Date.now() <= deadline) {
+          sleepSyncMs(20);
+          continue;
+        }
+        if (isBusy) {
+          throw new Error(`Timed out waiting for ${label}`);
+        }
+        throw err;
+      }
+    }
+
+    // Ensure the database file is initialized under the OS write lock
+    db.exec('CREATE TABLE IF NOT EXISTS _admission_mutex (id INTEGER PRIMARY KEY CHECK (id = 1))');
+    db.exec('INSERT OR IGNORE INTO _admission_mutex (id) VALUES (1)');
+
+    const result = fn();
+    db.exec('COMMIT');
+    inTx = false;
+    return result;
+  } catch (err) {
+    if (inTx) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+    }
+    throw err;
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+}
+
+export function withAdmissionLock(fn, { timeoutMs = 10000, lockTtlMs = 30000 } = {}) {
+  if (admissionLockDepth > 0) {
+    return fn();
+  }
+  admissionLockDepth += 1;
+  try {
+    if (DatabaseSync) {
+      return withSqliteMutex(ADMISSION_DB_PATH, fn, {
+        timeoutMs,
+        label: 'admission lock',
+      });
+    }
+    return withFileLock(ADMISSION_LOCK_PATH, fn, {
+      timeoutMs,
+      lockTtlMs,
+      label: 'admission lock',
+    });
+  } finally {
+    admissionLockDepth -= 1;
+  }
 }
 
 export function loadBinding(sessionId) {
@@ -4967,20 +5179,126 @@ function canonicalizeWorktreeRootKey(p) {
   }
 }
 
-export function resolvePhysicalWorktreeRoot(cwd) {
+export function resolvePhysicalWorktreeRootDetailed(cwd, options = {}) {
   const resolved = normalizeDisplayPath(cwd);
-  if (!resolved) return '';
-  const gitRoot = detectGitRoot(resolved);
-  const base = gitRoot || resolved;
+  if (!resolved) {
+    return { ok: true, status: 'not-git', root: '', isGit: false, gitRoot: null, error: null };
+  }
+  const gitRes = detectGitRootDetailed(resolved, options);
+  if (gitRes.status === 'error') {
+    return {
+      ok: false,
+      status: 'error',
+      root: null,
+      isGit: false,
+      gitRoot: null,
+      errorCode: 'ERR_GIT_ROOT_PROBE_FAILED',
+      error: gitRes.error || `Failed to probe Git root for ${resolved}`,
+    };
+  }
+  const base = gitRes.root || resolved;
   try {
     const real =
       typeof fs.realpathSync.native === 'function'
         ? fs.realpathSync.native(base)
         : fs.realpathSync(base);
-    return normalizeDisplayPath(real);
+    return {
+      ok: true,
+      status: gitRes.status,
+      root: normalizeDisplayPath(real),
+      isGit: gitRes.status === 'git',
+      gitRoot: gitRes.root,
+      error: null,
+    };
   } catch {
-    return base;
+    return {
+      ok: true,
+      status: gitRes.status,
+      root: base,
+      isGit: gitRes.status === 'git',
+      gitRoot: gitRes.root,
+      error: null,
+    };
   }
+}
+
+export function resolvePhysicalWorktreeRoot(cwd) {
+  const res = resolvePhysicalWorktreeRootDetailed(cwd);
+  if (res.ok) return res.root || '';
+  return normalizeDisplayPath(cwd) || '';
+}
+
+function makeLedgerUnreadableError(message) {
+  const err = new Error(message);
+  err.code = 'ERR_LEDGER_UNREADABLE';
+  return err;
+}
+
+export function loadJobStrict(jobId) {
+  if (!isValidJobId(jobId)) return null;
+  const p = path.join(JOBS_DIR, `${jobId}.json`);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const raw = fs.readFileSync(p, 'utf8');
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (parseErr) {
+        if (attempt < 3) {
+          sleepSyncMs(25);
+          continue;
+        }
+        throw makeLedgerUnreadableError(
+          `Corrupt job ledger file ${jobId}.json: ${parseErr?.message || 'invalid JSON'}`,
+        );
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw makeLedgerUnreadableError(`Invalid job ledger structure in ${jobId}.json`);
+      }
+      if (!parsed.jobId) parsed.jobId = jobId;
+      return parsed;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return null;
+      }
+      if (err && err.code === 'ERR_LEDGER_UNREADABLE') {
+        throw err;
+      }
+      lastErr = err;
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 3) {
+        sleepSyncMs(25 * (attempt + 1));
+        continue;
+      }
+      break;
+    }
+  }
+  throw makeLedgerUnreadableError(
+    `Unable to read job ledger file ${jobId}.json: ${lastErr?.message || String(lastErr)}`,
+  );
+}
+
+export function loadAllJobsStrict() {
+  if (!fs.existsSync(JOBS_DIR)) return [];
+  let entries;
+  try {
+    entries = fs.readdirSync(JOBS_DIR, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    throw makeLedgerUnreadableError(
+      `Unable to enumerate jobs directory: ${err?.message || String(err)}`,
+    );
+  }
+  const results = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    if (ent.name.startsWith('.')) continue;
+    const id = ent.name.slice(0, -5);
+    if (!isValidJobId(id)) continue;
+    const job = loadJobStrict(id);
+    if (job) results.push(job);
+  }
+  return results;
 }
 
 export function loadJob(jobId) {
@@ -5015,6 +5333,117 @@ export function loadAllJobs() {
     if (job) results.push(job);
   }
   return results;
+}
+
+function sessionMaintenancePath(sessionId) {
+  assertValidSessionId(sessionId);
+  return path.join(JOBS_DIR, `.maint-${sessionId}.json`);
+}
+
+function readActiveSessionMaintenance(sessionId) {
+  if (!isValidSessionId(sessionId)) return null;
+  const p = sessionMaintenancePath(sessionId);
+  let doc = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const raw = fs.readFileSync(p, 'utf8');
+      doc = JSON.parse(raw);
+      break;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null;
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 2) {
+        sleepSyncMs(25);
+        continue;
+      }
+      // Unreadable maintenance file: fail closed rather than allowing concurrent resume
+      return { sessionId, action: 'maintenance', unreadable: true };
+    }
+  }
+  if (!doc || typeof doc !== 'object') return null;
+
+  let ident = 'dead';
+  if (Number.isSafeInteger(doc.ownerPid) && doc.ownerPid > 0) {
+    if (doc.ownerPid === process.pid) {
+      ident = 'matched';
+    } else if (isPidAlive(doc.ownerPid)) {
+      const map = doc.ownerStartTime ? getProcessStartTimes([doc.ownerPid]) : new Map();
+      ident = evaluateProcessIdentity(doc.ownerPid, doc.ownerStartTime, map);
+    }
+  }
+  if (ident === 'matched' || ident === 'unverified') {
+    return doc;
+  }
+  // Definitively dead owner left stale maintenance marker: clean up safely
+  try {
+    fs.rmSync(p, { force: true });
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function acquireSessionMaintenance(sessionId, action, ownerStartTime) {
+  return withAdmissionLock(() => {
+    let activeJobs;
+    try {
+      ({ activeJobs } = reconcileActiveJobs({ cleanupExpired: false, strict: true }));
+    } catch (err) {
+      if (err && err.code === 'ERR_LEDGER_UNREADABLE') {
+        return { ok: false, errorCode: 'ERR_LEDGER_UNREADABLE', error: err.message };
+      }
+      throw err;
+    }
+    const activeForSession = activeJobs.filter((j) => j.sessionId && j.sessionId === sessionId);
+    if (activeForSession.length > 0) {
+      return {
+        ok: false,
+        errorCode: 'ERR_SESSION_HAS_ACTIVE_JOB',
+        error: `Session ${sessionId} has an active job (${activeForSession[0].jobId}); wait for completion or cancel it with codex_cancel before ${action}ing.`,
+        conflictingJobs: activeForSession.map(toConflictingJobSummary),
+      };
+    }
+
+    const existingMaint = readActiveSessionMaintenance(sessionId);
+    if (existingMaint) {
+      return {
+        ok: false,
+        errorCode: 'ERR_SESSION_BUSY',
+        error: `Session ${sessionId} already has a ${existingMaint.action || 'maintenance'} operation in progress.`,
+      };
+    }
+
+    const maintId = `maint_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    const record = {
+      maintId,
+      sessionId,
+      action,
+      ownerPid: process.pid,
+      ownerStartTime: ownerStartTime || getCurrentProcessStartTime() || null,
+      startedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic(sessionMaintenancePath(sessionId), record);
+    return { ok: true, maintId };
+  });
+}
+
+function releaseSessionMaintenance(sessionId, maintId) {
+  if (!isValidSessionId(sessionId) || !maintId) return;
+  try {
+    withAdmissionLock(() => {
+      const p = sessionMaintenancePath(sessionId);
+      try {
+        const raw = fs.readFileSync(p, 'utf8');
+        const doc = JSON.parse(raw);
+        if (doc?.maintId === maintId) {
+          fs.rmSync(p, { force: true });
+        }
+      } catch {
+        // already removed
+      }
+    });
+  } catch {
+    // best-effort release
+  }
 }
 
 export function saveJobAtomic(job, options = {}) {
@@ -5236,13 +5665,20 @@ function formatWaitJobEntry(job, nowMs = Date.now()) {
 }
 
 /**
- * Refreshes liveness of non-terminal jobs on disk:
- * - Strictly NEVER modifies any job whose owner process is still alive (matching ownerPid + ownerStartTime).
- * - If owner exited: child alive (matching pid + pidStartTime) -> `orphaned` (retains slot & write lock);
- *   child dead or PID reused -> `lost` (releases slot & write lock; never transitions to `completed`).
+ * Refreshes liveness of non-terminal jobs on disk using strict 3-state identity:
+ * - Strictly NEVER modifies any job whose owner is 'matched' OR 'unverified' (lookup failure != exit!).
+ * - If owner definitively exited ('dead' | 'mismatched'):
+ *     - child 'matched' OR 'unverified' -> `orphaned` (retains slot & write lock; NEVER backfills pidStartTime via heuristics).
+ *     - child 'dead' OR 'mismatched' -> `lost` (releases slot & write lock; never transitions to `completed`).
  * - Optionally cleans up terminal job files older than 24h (never deletes non-terminal files).
  */
-export function reconcileActiveJobs({ cleanupExpired = true, onlyJobIds = null } = {}) {
+export function reconcileActiveJobs({
+  cleanupExpired = true,
+  onlyJobIds = null,
+  strict = false,
+  getProcessStartTimes: getStartTimesFn = getProcessStartTimes,
+  isPidAlive: checkAliveFn = isPidAlive,
+} = {}) {
   let cleaned = 0;
   if (cleanupExpired && !onlyJobIds) {
     cleaned = cleanupExpiredTerminalJobs().cleaned;
@@ -5251,9 +5687,11 @@ export function reconcileActiveJobs({ cleanupExpired = true, onlyJobIds = null }
   let jobs;
   if (Array.isArray(onlyJobIds)) {
     const uniq = [...new Set(onlyJobIds.filter((id) => isValidJobId(id)))];
-    jobs = uniq.map((id) => loadJob(id)).filter(Boolean);
+    jobs = uniq
+      .map((id) => (strict ? loadJobStrict(id) : loadJob(id)))
+      .filter(Boolean);
   } else {
-    jobs = loadAllJobs();
+    jobs = strict ? loadAllJobsStrict() : loadAllJobs();
   }
 
   const activeCandidates = jobs.filter((j) => isJobActive(j.status));
@@ -5267,13 +5705,13 @@ export function reconcileActiveJobs({ cleanupExpired = true, onlyJobIds = null }
     if (job.status === 'orphaned') continue;
     if (!Number.isSafeInteger(job.ownerPid) || job.ownerPid <= 0) continue;
     if (job.ownerPid === process.pid) continue;
-    if (!isPidAlive(job.ownerPid)) continue;
+    if (!checkAliveFn(job.ownerPid)) continue;
     if (job.ownerStartTime) {
       remoteOwnerPidsToQuery.push(job.ownerPid);
     }
   }
   const remoteOwnerStartTimes =
-    remoteOwnerPidsToQuery.length > 0 ? getProcessStartTimes(remoteOwnerPidsToQuery) : new Map();
+    remoteOwnerPidsToQuery.length > 0 ? getStartTimesFn(remoteOwnerPidsToQuery) : new Map();
 
   const needsChildCheck = [];
   for (const job of activeCandidates) {
@@ -5282,29 +5720,31 @@ export function reconcileActiveJobs({ cleanupExpired = true, onlyJobIds = null }
       continue;
     }
 
-    let ownerAlive = false;
+    let ownerIdentity = 'dead';
     if (Number.isSafeInteger(job.ownerPid) && job.ownerPid > 0) {
       if (job.ownerPid === process.pid) {
         if (job.ownerStartTime) {
           const selfStart = getCurrentProcessStartTime();
-          ownerAlive = selfStart ? startTimesMatch(selfStart, job.ownerStartTime) : true;
+          ownerIdentity = !selfStart
+            ? 'unverified'
+            : startTimesMatch(selfStart, job.ownerStartTime)
+              ? 'matched'
+              : 'mismatched';
         } else {
-          ownerAlive = true;
+          ownerIdentity = 'matched';
         }
-      } else if (isPidAlive(job.ownerPid)) {
-        if (job.ownerStartTime) {
-          const actualOwnerStart = remoteOwnerStartTimes.get(job.ownerPid);
-          ownerAlive = Boolean(
-            actualOwnerStart && startTimesMatch(actualOwnerStart, job.ownerStartTime),
-          );
-        } else {
-          ownerAlive = true;
-        }
+      } else {
+        ownerIdentity = evaluateProcessIdentity(
+          job.ownerPid,
+          job.ownerStartTime,
+          remoteOwnerStartTimes,
+          { isPidAlive: checkAliveFn },
+        );
       }
     }
 
-    // Strict invariant: NEVER modify a job while its owner process is alive!
-    if (ownerAlive) continue;
+    // Strict fail-safe invariant: NEVER modify a job while its owner is alive OR unverified!
+    if (ownerIdentity === 'matched' || ownerIdentity === 'unverified') continue;
     needsChildCheck.push(job);
   }
 
@@ -5312,45 +5752,32 @@ export function reconcileActiveJobs({ cleanupExpired = true, onlyJobIds = null }
     return { jobs, activeJobs: activeCandidates, transitioned: [], cleaned };
   }
 
-  // Step 2: Check child liveness for dead-owner and already-orphaned jobs in ONE batched OS query
+  // Step 2: Check child liveness for definitively dead-owner and already-orphaned jobs
   const childPidsToQuery = [];
   for (const job of needsChildCheck) {
-    if (Number.isSafeInteger(job.pid) && job.pid > 0 && isPidAlive(job.pid)) {
+    if (Number.isSafeInteger(job.pid) && job.pid > 0 && checkAliveFn(job.pid) && job.pidStartTime) {
       childPidsToQuery.push(job.pid);
     }
   }
   const childStartTimes =
-    childPidsToQuery.length > 0 ? getProcessStartTimes(childPidsToQuery) : new Map();
+    childPidsToQuery.length > 0 ? getStartTimesFn(childPidsToQuery) : new Map();
 
   const transitioned = [];
   const nowIso = new Date().toISOString();
   const updatedById = new Map();
 
   for (const job of needsChildCheck) {
-    let childAlive = false;
-    let backfilledPidStartTime = null;
-
-    if (Number.isSafeInteger(job.pid) && job.pid > 0 && isPidAlive(job.pid)) {
-      const actualChildStart = childStartTimes.get(job.pid) || null;
-      if (job.pidStartTime) {
-        childAlive = Boolean(
-          actualChildStart && startTimesMatch(actualChildStart, job.pidStartTime),
-        );
-      } else if (actualChildStart) {
-        // Owner crashed during the brief post-spawn window before writing pidStartTime:
-        // verify process creation timestamp is within ±30s of job.startedAt before adopting as orphaned.
-        const actualMs = parseStartTimeToEpochMs(actualChildStart);
-        const startedMs = Date.parse(job.startedAt || '');
-        if (actualMs !== null && Number.isFinite(startedMs) && Math.abs(actualMs - startedMs) <= 30_000) {
-          childAlive = true;
-          backfilledPidStartTime = actualChildStart;
-        }
-      }
-    }
-
-    const desiredStatus = childAlive ? 'orphaned' : 'lost';
+    // Three-state child identity: 'matched' OR 'unverified' (live PID with missing/unreadable startTime)
+    // MUST stay 'orphaned' and retain slot/write lock; NEVER fabricate pidStartTime via time proximity!
+    const childIdentity = evaluateProcessIdentity(job.pid, job.pidStartTime, childStartTimes, {
+      isPidAlive: checkAliveFn,
+    });
+    const retainOrphan = childIdentity === 'matched' || childIdentity === 'unverified';
+    const desiredStatus = retainOrphan ? 'orphaned' : 'lost';
+    const identityUnverifiedFlag = retainOrphan && childIdentity === 'unverified';
     const needsWrite =
-      job.status !== desiredStatus || Boolean(backfilledPidStartTime && !job.pidStartTime);
+      job.status !== desiredStatus ||
+      Boolean(job.identityUnverified) !== identityUnverifiedFlag;
     if (!needsWrite) continue;
 
     // Re-read from disk immediately before writing so we never clobber concurrent terminal transitions
@@ -5363,9 +5790,9 @@ export function reconcileActiveJobs({ cleanupExpired = true, onlyJobIds = null }
     const nextJob = {
       ...latestDisk,
       status: desiredStatus,
-      ...(backfilledPidStartTime && !latestDisk.pidStartTime
-        ? { pidStartTime: backfilledPidStartTime }
-        : {}),
+      ...(retainOrphan
+        ? { identityUnverified: identityUnverifiedFlag }
+        : { identityUnverified: false }),
       updatedAt: nowIso,
       revision: (latestDisk.revision || 0) + 1,
       ...(desiredStatus === 'lost'
@@ -5406,6 +5833,11 @@ function getLatestJobSnapshot(jobId) {
     if ((disk.revision || 0) > (mem.revision || 0)) return disk;
     return mem;
   }
+  // #12: If another process cleaned up an expired terminal disk file, evict stale in-memory record too
+  if (mem && !disk && isJobTerminal(mem.status)) {
+    inMemoryJobs.delete(jobId);
+    return null;
+  }
   return disk || mem || null;
 }
 
@@ -5413,7 +5845,18 @@ function checkAdmissionRules(activeJobs, { sessionId = null, sandbox, worktree, 
   const effectiveSandbox = normalizeSandboxMode(sandbox);
   const isWriter = effectiveSandbox !== 'read-only';
 
-  // 1. Same session cannot have multiple non-terminal jobs
+  // #13: Per docs/async-orchestration-plan.md §4.3, check global 3-slot cap BEFORE same-session check!
+  // 1. Global execution slot limit (< 3 per DATA_DIR; starting, running, orphaned, read-only all count)
+  if (activeJobs.length >= MAX_CONCURRENT_JOBS) {
+    return {
+      ok: false,
+      errorCode: 'ERR_SLOTS_FULL',
+      error: `All ${MAX_CONCURRENT_JOBS} Codex execution slots are currently in use.`,
+      conflictingJobs: activeJobs.map(toConflictingJobSummary),
+    };
+  }
+
+  // 2. Same session cannot have multiple non-terminal jobs
   if (sessionId) {
     const sameSession = activeJobs.filter((j) => j.sessionId && j.sessionId === sessionId);
     if (sameSession.length > 0) {
@@ -5424,16 +5867,6 @@ function checkAdmissionRules(activeJobs, { sessionId = null, sandbox, worktree, 
         conflictingJobs: sameSession.map(toConflictingJobSummary),
       };
     }
-  }
-
-  // 2. Global execution slot limit (< 3 per DATA_DIR; starting, running, orphaned, read-only all count)
-  if (activeJobs.length >= MAX_CONCURRENT_JOBS) {
-    return {
-      ok: false,
-      errorCode: 'ERR_SLOTS_FULL',
-      error: `All ${MAX_CONCURRENT_JOBS} Codex execution slots are currently in use.`,
-      conflictingJobs: activeJobs.map(toConflictingJobSummary),
-    };
   }
 
   // 3. Write exclusivity checks (read-only jobs bypass write locks)
@@ -5505,7 +5938,19 @@ function admitStartingJob({
   const isWriter = effectiveSandbox !== 'read-only';
 
   return withAdmissionLock(() => {
-    const { activeJobs } = reconcileActiveJobs({ cleanupExpired: true });
+    let activeJobs;
+    try {
+      ({ activeJobs } = reconcileActiveJobs({ cleanupExpired: true, strict: true }));
+    } catch (err) {
+      if (err && err.code === 'ERR_LEDGER_UNREADABLE') {
+        return {
+          ok: false,
+          errorCode: 'ERR_LEDGER_UNREADABLE',
+          error: err.message,
+        };
+      }
+      throw err;
+    }
     const check = checkAdmissionRules(activeJobs, {
       sessionId,
       sandbox: effectiveSandbox,
@@ -5514,6 +5959,18 @@ function admitStartingJob({
     });
     if (!check.ok) {
       return check;
+    }
+
+    // #8: Block resume while archive or delete maintenance is in progress for this session
+    if (sessionId) {
+      const maint = readActiveSessionMaintenance(sessionId);
+      if (maint) {
+        return {
+          ok: false,
+          errorCode: 'ERR_SESSION_BUSY',
+          error: `Session ${sessionId} is currently being ${maint.action || 'maintained'}; wait until it finishes before resuming.`,
+        };
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -5587,6 +6044,12 @@ function persistJobEntry(entry, { allowOverwriteCancelled = false } = {}) {
   job.revision = (job.revision || 0) + 1;
   saveJobAtomic(job);
   entry.lastDiskWriteMs = Date.now();
+  // #12: Once terminal state is safely persisted to disk, release runtime references & evict from inMemoryJobs
+  if (isJobTerminal(job.status)) {
+    entry.child = null;
+    entry.cancel = null;
+    inMemoryJobs.delete(job.jobId);
+  }
   jobEvents.emit('change', job.jobId, job);
 }
 
@@ -5784,10 +6247,15 @@ export async function waitCodexJobs(rawParams = {}) {
   });
 }
 
-export async function cancelCodexJob(rawJobId) {
+export async function cancelCodexJob(rawJobId, options = {}) {
   const { jobId } = validateCancelParams({ jobId: rawJobId });
+  const checkAliveFn = typeof options.isPidAlive === 'function' ? options.isPidAlive : isPidAlive;
+  const getStartTimesFn =
+    typeof options.getProcessStartTimes === 'function'
+      ? options.getProcessStartTimes
+      : getProcessStartTimes;
 
-  // 1. In-process owned active job: cancel exact child handle directly
+  // 1. In-process owned active job: cancel verified child handle directly; active owner is sole terminal writer
   const memEntry = inMemoryJobs.get(jobId);
   if (memEntry && isJobActive(memEntry.job.status)) {
     memEntry.cancelRequested = true;
@@ -5801,29 +6269,69 @@ export async function cancelCodexJob(rawJobId) {
     if (memEntry.donePromise) {
       await Promise.race([
         memEntry.donePromise.catch(() => {}),
-        new Promise((r) => setTimeout(r, 3500)),
+        new Promise((r) => setTimeout(r, 4000)),
       ]);
     }
 
     const latest = getLatestJobSnapshot(jobId) || memEntry.job;
-    if (!isJobTerminal(latest.status)) {
-      const nowIso = new Date().toISOString();
-      memEntry.job.status = 'cancelled';
-      memEntry.job.completedAt = nowIso;
-      memEntry.job.durationMs = computeJobElapsedMs(memEntry.job);
-      memEntry.job.error = 'Cancelled via codex_cancel';
-      persistJobEntry(memEntry, { allowOverwriteCancelled: true });
-      if (memEntry.job.sessionId) {
-        clearBindingRunningIfMatchingPid(memEntry.job.sessionId, memEntry.job.pid);
+    if (isJobTerminal(latest.status)) {
+      if (latest.status === 'cancelled') {
+        return {
+          ok: true,
+          jobId,
+          sessionId: latest.sessionId || null,
+          status: 'cancelled',
+          pid: latest.pid || null,
+        };
+      }
+      return {
+        ok: false,
+        jobId,
+        sessionId: latest.sessionId || null,
+        status: latest.status,
+        alreadyTerminal: true,
+        errorCode: 'ERR_JOB_ALREADY_TERMINAL',
+        error: `Job ${jobId} already settled in terminal state: ${latest.status}`,
+      };
+    }
+
+    // Never falsely mark cancelled or release write lock if child process is still alive!
+    const targetPid = memEntry.job.pid;
+    const childExited = typeof memEntry.isChildExited === 'function' ? memEntry.isChildExited() : false;
+    if (targetPid && (!childExited || checkAliveFn(targetPid))) {
+      const startMap = memEntry.job.pidStartTime ? getStartTimesFn([targetPid]) : new Map();
+      const ident = evaluateProcessIdentity(targetPid, memEntry.job.pidStartTime, startMap, {
+        isPidAlive: checkAliveFn,
+      });
+      if (ident === 'matched' || ident === 'unverified') {
+        return {
+          ok: false,
+          jobId,
+          sessionId: memEntry.job.sessionId || null,
+          status: memEntry.job.status,
+          pid: targetPid,
+          errorCode: 'ERR_KILL_UNVERIFIED',
+          error: `Unable to confirm termination of active child PID ${targetPid}; slot and write lock retained.`,
+        };
       }
     }
-    const finalJob = getLatestJobSnapshot(jobId) || memEntry.job;
+
+    // Confirmed child is not running (e.g. cancelled before spawn and donePromise slow): owner settles cleanly
+    const nowIso = new Date().toISOString();
+    memEntry.job.status = 'cancelled';
+    memEntry.job.completedAt = nowIso;
+    memEntry.job.durationMs = computeJobElapsedMs(memEntry.job);
+    memEntry.job.error = 'Cancelled via codex_cancel';
+    persistJobEntry(memEntry, { allowOverwriteCancelled: true });
+    if (memEntry.job.sessionId) {
+      clearBindingRunningIfMatchingPid(memEntry.job.sessionId, memEntry.job.pid);
+    }
     return {
       ok: true,
       jobId,
-      sessionId: finalJob.sessionId || null,
-      status: finalJob.status,
-      pid: finalJob.pid || null,
+      sessionId: memEntry.job.sessionId || null,
+      status: 'cancelled',
+      pid: memEntry.job.pid || null,
     };
   }
 
@@ -5839,58 +6347,131 @@ export async function cancelCodexJob(rawJobId) {
     };
   }
 
-  if (isJobTerminal(diskJob.status)) {
-    if (diskJob.status === 'cancelled') {
+  const formatAlreadyTerminal = (j) => {
+    if (j.status === 'cancelled') {
       return {
         ok: true,
         jobId,
-        sessionId: diskJob.sessionId || null,
+        sessionId: j.sessionId || null,
         status: 'cancelled',
+        pid: j.pid || null,
         alreadyTerminal: true,
       };
     }
     return {
       ok: false,
       jobId,
-      sessionId: diskJob.sessionId || null,
-      status: diskJob.status,
+      sessionId: j.sessionId || null,
+      status: j.status,
+      pid: j.pid || null,
       alreadyTerminal: true,
       errorCode: 'ERR_JOB_ALREADY_TERMINAL',
-      error: `Job ${jobId} is already in terminal state: ${diskJob.status}`,
+      error: `Job ${jobId} is already in terminal state: ${j.status}`,
     };
+  };
+
+  if (isJobTerminal(diskJob.status)) {
+    return formatAlreadyTerminal(diskJob);
   }
 
-  // Brief wait if remote owner is mid-spawn or populating pidStartTime (< 2.5s old)
-  const startedMs = Date.parse(diskJob.startedAt || '');
-  if (
-    Number.isFinite(startedMs) &&
-    Date.now() - startedMs < 2500 &&
-    ((diskJob.status === 'starting' && !diskJob.pid) || (diskJob.pid && !diskJob.pidStartTime))
-  ) {
-    const waitUntil = Date.now() + 1200;
+  // Evaluate whether the owning MCP/CLI process is alive (or unverified).
+  // Strict single-writer invariant: while owner is alive/unverified, remote caller ONLY records
+  // `cancelRequestedAt` and awaits owner settlement; remote caller ONLY takes over terminal write
+  // after confirming owner is definitively 'dead' or 'mismatched'!
+  const probeOwnerIdentity = (jobObj) => {
+    if (!jobObj || jobObj.status === 'orphaned') return 'dead';
+    if (!Number.isSafeInteger(jobObj.ownerPid) || jobObj.ownerPid <= 0) return 'dead';
+    if (!checkAliveFn(jobObj.ownerPid)) return 'dead';
+    const map = jobObj.ownerStartTime ? getStartTimesFn([jobObj.ownerPid]) : new Map();
+    return evaluateProcessIdentity(jobObj.ownerPid, jobObj.ownerStartTime, map, {
+      isPidAlive: checkAliveFn,
+    });
+  };
+
+  let ownerIdentity = probeOwnerIdentity(diskJob);
+  if (ownerIdentity === 'matched' || ownerIdentity === 'unverified') {
+    const reqResult = withAdmissionLock(() => {
+      const latest = loadJob(jobId);
+      if (!latest) return { missing: true };
+      if (isJobTerminal(latest.status)) return { terminal: latest };
+      if (!latest.cancelRequestedAt) {
+        const nowIso = new Date().toISOString();
+        const marked = {
+          ...latest,
+          cancelRequestedAt: nowIso,
+          updatedAt: nowIso,
+          revision: (latest.revision || 0) + 1,
+        };
+        saveJobAtomic(marked);
+        return { marked };
+      }
+      return { marked: latest };
+    });
+    if (reqResult.missing) {
+      return {
+        ok: false,
+        status: 404,
+        jobId,
+        errorCode: 'ERR_JOB_NOT_FOUND',
+        error: `Job not found: ${jobId}`,
+      };
+    }
+    if (reqResult.terminal) {
+      return formatAlreadyTerminal(reqResult.terminal);
+    }
+    diskJob = reqResult.marked;
+
+    // Wait for the live owner to observe cancelRequestedAt, terminate its child, and write terminal state
+    const waitMs = Number(options.remoteCancelWaitMs) || 4500;
+    const waitUntil = Date.now() + waitMs;
+    let lastOwnerCheckMs = Date.now();
     while (Date.now() < waitUntil) {
       await new Promise((r) => setTimeout(r, 60));
-      const refreshed = loadJob(jobId);
-      if (!refreshed) break;
-      diskJob = refreshed;
-      if (isJobTerminal(diskJob.status)) break;
-      if (diskJob.pid && diskJob.pidStartTime) break;
+      const latest = loadJob(jobId);
+      if (!latest) break;
+      diskJob = latest;
+      if (isJobTerminal(diskJob.status)) {
+        if (diskJob.status === 'cancelled') {
+          return {
+            ok: true,
+            jobId,
+            sessionId: diskJob.sessionId || null,
+            status: 'cancelled',
+            pid: diskJob.pid || null,
+          };
+        }
+        return formatAlreadyTerminal(diskJob);
+      }
+      if (Date.now() - lastOwnerCheckMs >= 300) {
+        lastOwnerCheckMs = Date.now();
+        ownerIdentity = probeOwnerIdentity(diskJob);
+        if (ownerIdentity === 'dead' || ownerIdentity === 'mismatched') {
+          break;
+        }
+      }
     }
-    if (isJobTerminal(diskJob.status)) {
+
+    // Re-check owner one final time before deciding whether to take over or report pending
+    ownerIdentity = probeOwnerIdentity(diskJob);
+    if (ownerIdentity === 'matched' || ownerIdentity === 'unverified') {
       return {
-        ok: diskJob.status === 'cancelled',
+        ok: false,
         jobId,
         sessionId: diskJob.sessionId || null,
         status: diskJob.status,
-        alreadyTerminal: true,
-        ...(diskJob.status === 'cancelled'
-          ? {}
-          : {
-              errorCode: 'ERR_JOB_ALREADY_TERMINAL',
-              error: `Job ${jobId} is already in terminal state: ${diskJob.status}`,
-            }),
+        pid: diskJob.pid || null,
+        cancelRequested: true,
+        errorCode: 'ERR_CANCEL_PENDING',
+        error: `Cancel request recorded for ${jobId}; active owner PID ${diskJob.ownerPid} has not yet settled the job (write lock retained).`,
       };
     }
+  }
+
+  // Dead/mismatched owner takeover path (orphaned job or owner crashed):
+  // Refresh latest disk snapshot first so we never miss a pid written just before owner exit
+  diskJob = loadJob(jobId) || diskJob;
+  if (isJobTerminal(diskJob.status)) {
+    return formatAlreadyTerminal(diskJob);
   }
 
   let killResult = { ok: true, pid: diskJob.pid || null, killed: false, alreadyExited: true };
@@ -5926,6 +6507,10 @@ export async function cancelCodexJob(rawJobId) {
     return updated;
   });
 
+  if (finalJob.status !== 'cancelled') {
+    return formatAlreadyTerminal(finalJob);
+  }
+
   if (finalJob.sessionId) {
     clearBindingRunningIfMatchingPid(finalJob.sessionId, finalJob.pid);
   }
@@ -5955,21 +6540,78 @@ function runGitSync(cwd, args, timeoutMs = 8000) {
       maxBuffer: 16 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return { ok: true, stdout: out, stderr: '' };
+    return { ok: true, stdout: out, stderr: '', exitCode: 0, errorCode: null };
   } catch (err) {
     return {
       ok: false,
       stdout: String(err.stdout || ''),
       stderr: String(err.stderr || err.message || ''),
+      exitCode: typeof err.status === 'number' ? err.status : null,
+      errorCode: err.code || null,
     };
   }
 }
 
+function runGitAsync(cwd, args, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      args,
+      {
+        cwd,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ ok: true, stdout: String(stdout || ''), stderr: '', exitCode: 0, errorCode: null });
+          return;
+        }
+        resolve({
+          ok: false,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || err.message || ''),
+          exitCode: typeof err.code === 'number' ? err.code : null,
+          errorCode: typeof err.code === 'string' ? err.code : null,
+        });
+      },
+    );
+  });
+}
+
+export function detectGitRootDetailed(cwd, options = {}) {
+  const runner = typeof options.runGitSync === 'function' ? options.runGitSync : runGitSync;
+  let lastRes = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = runner(cwd, ['rev-parse', '--show-toplevel'], 4000);
+    if (res.ok) {
+      const root = String(res.stdout || '').trim();
+      return root
+        ? { status: 'git', root: path.resolve(root), error: null }
+        : { status: 'not-git', root: null, error: null };
+    }
+    if (/not a git repository/i.test(res.stderr || '')) {
+      return { status: 'not-git', root: null, error: null };
+    }
+    if (res.errorCode === 'ENOENT') {
+      // git binary not installed on host -> treat as non-git
+      return { status: 'not-git', root: null, error: null };
+    }
+    lastRes = res;
+    if (attempt === 0) sleepSyncMs(40);
+  }
+  return {
+    status: 'error',
+    root: null,
+    error: lastRes?.stderr || 'git rev-parse --show-toplevel failed',
+  };
+}
+
 function detectGitRoot(cwd) {
-  const res = runGitSync(cwd, ['rev-parse', '--show-toplevel'], 4000);
-  if (!res.ok) return null;
-  const root = res.stdout.trim();
-  return root ? path.resolve(root) : null;
+  const res = detectGitRootDetailed(cwd);
+  return res.status === 'git' ? res.root : null;
 }
 
 function hashFileQuick(absPath, size) {
@@ -6173,6 +6815,231 @@ export function captureWorkspaceSnapshot(cwd) {
           mtimeMs: st.mtimeMs,
           sha1: hashFileQuick(fullPath, st.size),
         });
+      }
+    }
+  }
+
+  return {
+    mode: 'fs',
+    root: resolvedCwd,
+    cwd: resolvedCwd,
+    isGit: false,
+    gitRoot: null,
+    head: null,
+    complete: !truncated && !readError,
+    truncated,
+    error: readError,
+    statusMap: new Map(),
+    numstatMap: new Map(),
+    files,
+  };
+}
+
+async function hashFileQuickAsync(absPath, size) {
+  if (size > MAX_HASH_BYTES) return null;
+  try {
+    const buf = await fs.promises.readFile(absPath);
+    return crypto.createHash('sha1').update(buf).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+async function parseGitNumstatMapAsync(cwd, gitRoot, extraArgs = []) {
+  const map = new Map();
+  const res = await runGitAsync(cwd, ['diff', '--numstat', '-z', ...extraArgs], 8000);
+  if (!res.ok || !res.stdout) return { ok: res.ok, map, error: res.ok ? null : res.stderr };
+  const tokens = res.stdout.split('\0');
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i++];
+    if (!tok) continue;
+    const parts = tok.split('\t');
+    if (parts.length < 3) continue;
+    const addRaw = parts[0];
+    const delRaw = parts[1];
+    let fileRel = parts.slice(2).join('\t');
+    if (fileRel === '' && i + 1 < tokens.length) {
+      i++;
+      fileRel = tokens[i++] || '';
+    }
+    if (!fileRel) continue;
+    const abs = path.resolve(gitRoot, fileRel);
+    const relToCwd = toPosixRel(path.relative(cwd, abs));
+    if (!relToCwd || relToCwd.startsWith('../')) continue;
+    const additions = addRaw === '-' ? null : Number.parseInt(addRaw, 10);
+    const deletions = delRaw === '-' ? null : Number.parseInt(delRaw, 10);
+    const prev = map.get(relToCwd);
+    if (prev) {
+      map.set(relToCwd, {
+        additions:
+          prev.additions === null || additions === null ? null : prev.additions + additions,
+        deletions:
+          prev.deletions === null || deletions === null ? null : prev.deletions + deletions,
+      });
+    } else {
+      map.set(relToCwd, {
+        additions: Number.isFinite(additions) ? additions : null,
+        deletions: Number.isFinite(deletions) ? deletions : null,
+      });
+    }
+  }
+  return { ok: true, map, error: null };
+}
+
+async function parseGitStatusMapAsync(cwd, gitRoot) {
+  const statusMap = new Map();
+  const res = await runGitAsync(cwd, ['status', '--porcelain=v1', '-uall', '-z'], 8000);
+  if (!res.ok) {
+    return {
+      ok: false,
+      statusMap,
+      truncated: false,
+      error: res.stderr || 'git status failed',
+    };
+  }
+  if (!res.stdout) {
+    return { ok: true, statusMap, truncated: false, error: null };
+  }
+  const tokens = res.stdout.split('\0');
+  let i = 0;
+  let count = 0;
+  let truncated = false;
+  while (i < tokens.length) {
+    const entry = tokens[i++];
+    if (!entry || entry.length < 4) continue;
+    if (count >= MAX_WALK_FILES) {
+      truncated = true;
+      break;
+    }
+    const code = entry.slice(0, 2);
+    const relFromGitRoot = entry.slice(3);
+    if (code[0] === 'R' || code[0] === 'C' || code[1] === 'R' || code[1] === 'C') {
+      i++;
+    }
+    const abs = path.resolve(gitRoot, relFromGitRoot);
+    const relToCwd = toPosixRel(path.relative(cwd, abs));
+    if (!relToCwd || relToCwd.startsWith('../')) continue;
+    let st = null;
+    try {
+      st = await fs.promises.stat(abs);
+    } catch {
+      st = null;
+    }
+    const exists = Boolean(st && st.isFile());
+    statusMap.set(relToCwd, {
+      code,
+      exists,
+      size: exists ? st.size : 0,
+      mtimeMs: exists ? st.mtimeMs : 0,
+      sha1: exists ? await hashFileQuickAsync(abs, st.size) : null,
+    });
+    count++;
+    if (count % 64 === 0) {
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+  return { ok: true, statusMap, truncated, error: null };
+}
+
+export async function captureWorkspaceSnapshotAsync(cwd, { knownGitRoot = undefined } = {}) {
+  const resolvedCwd = normalizeDisplayPath(cwd);
+  if (!resolvedCwd || !fs.existsSync(resolvedCwd)) {
+    return {
+      mode: 'error',
+      root: resolvedCwd,
+      cwd: resolvedCwd,
+      isGit: false,
+      gitRoot: null,
+      head: null,
+      complete: false,
+      truncated: false,
+      error: `Directory does not exist: ${resolvedCwd}`,
+      statusMap: new Map(),
+      numstatMap: new Map(),
+      files: new Map(),
+    };
+  }
+
+  let gitRoot = knownGitRoot;
+  if (gitRoot === undefined) {
+    const probe = await runGitAsync(resolvedCwd, ['rev-parse', '--show-toplevel'], 4000);
+    gitRoot = probe.ok && probe.stdout.trim() ? path.resolve(probe.stdout.trim()) : null;
+  }
+
+  if (gitRoot) {
+    const headRes = await runGitAsync(resolvedCwd, ['rev-parse', 'HEAD'], 4000);
+    const head = headRes.ok ? headRes.stdout.trim() : null;
+    const [stRes, nsRes] = await Promise.all([
+      parseGitStatusMapAsync(resolvedCwd, gitRoot),
+      head
+        ? parseGitNumstatMapAsync(resolvedCwd, gitRoot, ['HEAD'])
+        : parseGitNumstatMapAsync(resolvedCwd, gitRoot, []),
+    ]);
+    const complete = Boolean(stRes.ok && !stRes.truncated);
+    return {
+      mode: 'git',
+      root: resolvedCwd,
+      cwd: resolvedCwd,
+      isGit: true,
+      gitRoot,
+      head,
+      complete,
+      truncated: stRes.truncated,
+      error: stRes.error || (nsRes.ok ? null : nsRes.error),
+      statusMap: stRes.statusMap,
+      numstatMap: nsRes.map,
+      files: new Map(),
+    };
+  }
+
+  const files = new Map();
+  let truncated = false;
+  let readError = null;
+  const stack = [resolvedCwd];
+  let visitedCount = 0;
+
+  while (stack.length > 0 && !truncated) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      readError = readError || err.message;
+      continue;
+    }
+    for (const ent of entries) {
+      if (files.size >= MAX_WALK_FILES) {
+        truncated = true;
+        break;
+      }
+      if (ent.isSymbolicLink()) continue;
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (!EXCLUDED_WALK_DIRS.has(ent.name)) {
+          stack.push(fullPath);
+        }
+      } else if (ent.isFile()) {
+        let st = null;
+        try {
+          st = await fs.promises.stat(fullPath);
+        } catch {
+          st = null;
+        }
+        if (!st) {
+          readError = readError || `Unable to stat ${fullPath}`;
+          continue;
+        }
+        const rel = toPosixRel(path.relative(resolvedCwd, fullPath));
+        files.set(rel, {
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          sha1: await hashFileQuickAsync(fullPath, st.size),
+        });
+      }
+      visitedCount++;
+      if (visitedCount % 64 === 0) {
+        await new Promise((r) => setImmediate(r));
       }
     }
   }
@@ -6588,10 +7455,12 @@ export function attributeTurnFileChanges({
     };
   }
 
+  // #14: Only report 'events+snapshot' when actual file_change events were observed;
+  // ordinary JSONL messages (thread.started / agent_message) are not file-change evidence.
   return {
     filesChanged: [],
     unattributedChanges: [],
-    attribution: sawJsonlEvents ? 'events+snapshot' : 'snapshot',
+    attribution: 'snapshot',
   };
 }
 
@@ -7395,11 +8264,17 @@ function runCodexJsonlProcess({
     let timedOut = false;
     let cancelled = false;
     let settled = false;
+    let childExited = false;
+    let knownPidStartTime = null;
     let killGraceTimer = null;
     let lastEvent = null;
     let sawJsonlEvents = false;
     let sawFileChangeEvent = false;
     const eventChanges = [];
+
+    child.once('exit', () => {
+      childExited = true;
+    });
 
     const usageTotals = { input: 0, cached: 0, output: 0 };
     let sawTurnCompletedUsage = false;
@@ -7431,7 +8306,27 @@ function runCodexJsonlProcess({
     const forceTerminate = (isTimeout) => {
       if (isTimeout) timedOut = true;
       else cancelled = true;
-      killProcessTree(child);
+
+      if (process.platform === 'win32') {
+        // #4: Never invoke numeric-PID taskkill after root child already exited (PID reuse guard!).
+        // While child handle has not exited, OS holds the PID; still prefer startTime-verified kill when known.
+        if (!childExited && child.pid) {
+          if (knownPidStartTime) {
+            killProcessTreeByPid(child.pid, knownPidStartTime);
+          } else {
+            killProcessTree(child);
+          }
+        }
+      } else {
+        if (!childExited || isProcessGroupAlive(child.pid)) {
+          if (knownPidStartTime && child.pid && !childExited) {
+            killProcessTreeByPid(child.pid, knownPidStartTime);
+          } else {
+            killProcessTree(child);
+          }
+        }
+      }
+
       if (!killGraceTimer) {
         killGraceTimer = setTimeout(() => {
           try {
@@ -7477,7 +8372,14 @@ function runCodexJsonlProcess({
 
     if (typeof onSpawn === 'function' && child.pid) {
       try {
-        onSpawn(child.pid, { child, cancel: () => forceTerminate(false) });
+        onSpawn(child.pid, {
+          child,
+          cancel: () => forceTerminate(false),
+          setPidStartTime: (st) => {
+            if (st) knownPidStartTime = st;
+          },
+          isChildExited: () => childExited,
+        });
       } catch {
         // ignore
       }
@@ -7723,10 +8625,13 @@ function readTmpLastMessage(tmpPath, fallbackText) {
   return fallbackText || '';
 }
 
-function attachJobPidStartTimeLookup(entry, pid) {
+function attachJobPidStartTimeLookup(entry, pid, attempt = 0) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   getProcessStartTimeAsync(pid)
     .then((startTime) => {
+      if (startTime) {
+        entry.setPidStartTime?.(startTime);
+      }
       if (
         startTime &&
         !entry.settled &&
@@ -7740,14 +8645,49 @@ function attachJobPidStartTimeLookup(entry, pid) {
         } catch {
           // ignore transient write error
         }
+      } else if (
+        !startTime &&
+        attempt === 0 &&
+        !entry.settled &&
+        entry.job.pid === pid &&
+        isPidAlive(pid)
+      ) {
+        const retryTimer = setTimeout(() => attachJobPidStartTimeLookup(entry, pid, 1), 150);
+        retryTimer.unref?.();
       }
     })
     .catch(() => {});
 }
 
-async function waitForJobOrTimeout(entry, waitSeconds, waitSignal) {
+function startOwnerRemoteCancelWatcher(entry) {
+  const jobId = entry?.job?.jobId;
+  if (!jobId) return () => {};
+  const timer = setInterval(() => {
+    if (entry.settled || entry.cancelRequested) {
+      clearInterval(timer);
+      return;
+    }
+    const disk = loadJob(jobId);
+    if (disk?.cancelRequestedAt || disk?.status === 'cancelled') {
+      entry.cancelRequested = true;
+      clearInterval(timer);
+      if (typeof entry.cancel === 'function') {
+        try {
+          entry.cancel('remote-codex-cancel');
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 100);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+async function waitForJobOrTimeoutMs(entry, waitMs, waitSignal) {
   if (entry.settled) return true;
-  if (waitSeconds <= 0 || waitSignal?.aborted) return false;
+  const budgetMs = Math.max(0, Math.round(Number(waitMs) || 0));
+  if (budgetMs <= 0 || waitSignal?.aborted) return false;
   await new Promise((resolve) => {
     let done = false;
     const finish = () => {
@@ -7758,7 +8698,7 @@ async function waitForJobOrTimeout(entry, waitSeconds, waitSignal) {
       resolve();
     };
     const onAbort = () => finish();
-    const timer = setTimeout(finish, waitSeconds * 1000);
+    const timer = setTimeout(finish, budgetMs);
     timer.unref?.();
     if (waitSignal) waitSignal.addEventListener('abort', onAbort, { once: true });
     entry.donePromise.finally(finish);
@@ -7766,12 +8706,7 @@ async function waitForJobOrTimeout(entry, waitSeconds, waitSignal) {
   return entry.settled;
 }
 
-function findActiveJobsForSession(sessionId) {
-  const { activeJobs } = reconcileActiveJobs({ cleanupExpired: false });
-  return activeJobs.filter((j) => j.sessionId && j.sessionId === sessionId);
-}
-
-export async function dispatchCodexRun(rawParams = {}) {
+export async function dispatchCodexRun(rawParams = {}, internalOptions = {}) {
   const params = validateRunParams(rawParams, { allowSignal: true });
   const {
     cwd,
@@ -7824,9 +8759,27 @@ export async function dispatchCodexRun(rawParams = {}) {
     (typeof title === 'string' && title.trim()) ||
     prompt.trim().split(/\r?\n/)[0].slice(0, 72);
 
-  const initialGitRoot = detectGitRoot(resolvedCwd);
+  // #10: Distinguish confirmed non-git directory from Git probe errors for write admission!
+  const worktreeProbe = resolvePhysicalWorktreeRootDetailed(resolvedCwd, {
+    runGitSync: internalOptions.runGitSync,
+  });
+  const isWriter = normalizeSandboxMode(sandbox) !== 'read-only';
+  if (!worktreeProbe.ok && isWriter && !worktree) {
+    return {
+      ok: false,
+      errorCode: worktreeProbe.errorCode || 'ERR_GIT_ROOT_PROBE_FAILED',
+      error:
+        worktreeProbe.error ||
+        `Unable to verify Git repository root for ${resolvedCwd}; refusing write admission to avoid splitting worktree lock.`,
+    };
+  }
+  const initialGitRoot = worktreeProbe.ok ? worktreeProbe.gitRoot : null;
   const isGit = Boolean(initialGitRoot);
-  const physicalWorktreeRoot = worktree ? null : resolvePhysicalWorktreeRoot(resolvedCwd);
+  const physicalWorktreeRoot = worktree
+    ? null
+    : worktreeProbe.ok
+      ? worktreeProbe.root
+      : resolvedCwd;
 
   // Warm owner start time outside admission lock
   const ownerStartTime = await ensureCurrentProcessStartTimeAsync();
@@ -7856,24 +8809,8 @@ export async function dispatchCodexRun(rawParams = {}) {
   const runId = crypto.randomUUID();
   const leaseExpiresAtMs = Date.now() + timeoutMs + LEASE_GRACE_MS;
   const isAsyncMode = waitSeconds !== undefined;
-
-  let beforeSnap;
-  try {
-    beforeSnap = captureWorkspaceSnapshot(resolvedCwd);
-  } catch (err) {
-    const nowIso = new Date().toISOString();
-    entry.job.status = 'failed';
-    entry.job.completedAt = nowIso;
-    entry.job.durationMs = computeJobElapsedMs(entry.job);
-    entry.job.error = err?.message || String(err);
-    entry.settled = true;
-    try {
-      persistJobEntry(entry);
-    } catch {
-      // ignore
-    }
-    throw err;
-  }
+  // #11: Account for snapshot + spawn time inside waitSeconds deadline budget
+  const waitDeadlineMs = isAsyncMode && waitSeconds > 0 ? Date.now() + waitSeconds * 1000 : 0;
 
   const tmpLastMsg = path.join(
     os.tmpdir(),
@@ -7889,9 +8826,54 @@ export async function dispatchCodexRun(rawParams = {}) {
 
   let lockedSessionId = null;
   let initialBindingCreated = false;
+  const captureBeforeSnapshotFn =
+    typeof internalOptions.captureBeforeSnapshot === 'function'
+      ? internalOptions.captureBeforeSnapshot
+      : (dir) => captureWorkspaceSnapshotAsync(dir, { knownGitRoot: initialGitRoot });
 
   const runPromise = (async () => {
+    const stopCancelWatcher = startOwnerRemoteCancelWatcher(entry);
     try {
+      // #11: Run before-snapshot asynchronously BEFORE spawning codex so MCP event loop never blocks!
+      const beforeSnap = await captureBeforeSnapshotFn(resolvedCwd);
+
+      // #5: Check if cancelled (in-process or remote cancelRequestedAt) before spawning child
+      const preSpawnDisk = loadJob(jobId);
+      if (
+        entry.cancelRequested ||
+        preSpawnDisk?.cancelRequestedAt ||
+        preSpawnDisk?.status === 'cancelled' ||
+        (!isAsyncMode && signal?.aborted)
+      ) {
+        entry.cancelRequested = true;
+        const nowIso = new Date().toISOString();
+        entry.job.status = 'cancelled';
+        entry.job.completedAt = nowIso;
+        entry.job.durationMs = computeJobElapsedMs(entry.job);
+        entry.job.error = preSpawnDisk?.error || 'Cancelled before process spawn';
+        entry.settled = true;
+        persistJobEntry(entry, { allowOverwriteCancelled: true });
+        entry.result = {
+          ok: false,
+          jobId,
+          status: 'cancelled',
+          sessionId: null,
+          title: effectiveTitle,
+          cwd: resolvedCwd,
+          worktreeRoot: entry.job.worktreeRoot || null,
+          finalMessage: '',
+          filesChanged: [],
+          unattributedChanges: [],
+          attribution: 'snapshot',
+          snapshotComplete: false,
+          usage: null,
+          durationMs: entry.job.durationMs,
+          exitCode: 130,
+          error: entry.job.error,
+        };
+        return entry.result;
+      }
+
       const runRes = await runCodexJsonlProcess({
         bin,
         args,
@@ -7903,8 +8885,10 @@ export async function dispatchCodexRun(rawParams = {}) {
           entry.spawned = true;
           entry.child = handle?.child || null;
           entry.cancel = handle?.cancel || null;
+          entry.setPidStartTime = handle?.setPidStartTime || null;
+          entry.isChildExited = handle?.isChildExited || null;
           const disk = loadJob(jobId);
-          if (entry.cancelRequested || disk?.status === 'cancelled') {
+          if (entry.cancelRequested || disk?.cancelRequestedAt || disk?.status === 'cancelled') {
             entry.cancelRequested = true;
             entry.job.pid = pid;
             try {
@@ -8253,6 +9237,7 @@ export async function dispatchCodexRun(rawParams = {}) {
       }
       return entry.result;
     } finally {
+      stopCancelWatcher();
       entry.settled = true;
       try {
         fs.rmSync(tmpLastMsg, { force: true });
@@ -8272,14 +9257,12 @@ export async function dispatchCodexRun(rawParams = {}) {
     return entry.result;
   }
 
-  // If spawn failed synchronously (no PID acquired), surface failure immediately
-  if (!entry.spawned) {
-    await runPromise;
-    if (entry.error) throw entry.error;
-    return entry.result;
-  }
-
+  // #11: Return immediately on waitSeconds === 0 without blocking on async beforeSnap or spawn!
   if (waitSeconds === 0) {
+    if (entry.settled) {
+      if (entry.error) throw entry.error;
+      return entry.result;
+    }
     return {
       ok: true,
       status: entry.job.status === 'starting' ? 'running' : entry.job.status,
@@ -8289,8 +9272,12 @@ export async function dispatchCodexRun(rawParams = {}) {
     };
   }
 
-  // waitSeconds in 1..120: wait up to N seconds; if not finished, detach to background without killing
-  const finishedInWindow = await waitForJobOrTimeout(entry, waitSeconds, waitSignal);
+  // waitSeconds in 1..120: wait up to remaining budget from admission; if not finished, detach to background without killing
+  const finishedInWindow = await waitForJobOrTimeoutMs(
+    entry,
+    Math.max(0, waitDeadlineMs - Date.now()),
+    waitSignal,
+  );
   if (finishedInWindow) {
     if (entry.error) throw entry.error;
     return entry.result;
@@ -8298,14 +9285,14 @@ export async function dispatchCodexRun(rawParams = {}) {
 
   return {
     ok: true,
-    status: entry.job.status,
+    status: entry.job.status === 'starting' ? 'running' : entry.job.status,
     jobId,
     sessionId: entry.job.sessionId || null,
     title: effectiveTitle,
   };
 }
 
-export async function dispatchCodexResume(rawParams = {}) {
+export async function dispatchCodexResume(rawParams = {}, internalOptions = {}) {
   const params = validateResumeParams(rawParams, { allowSignal: true });
   const { sessionId, prompt, model, effort, timeoutMs, waitSeconds, signal, waitSignal } = params;
 
@@ -8373,14 +9360,29 @@ export async function dispatchCodexResume(rawParams = {}) {
     existingPreview?.agyCallerKind || fallbackAgyMeta?.callerKind || 'unbound';
   const effectiveCallerRole = existingPreview?.agyCallerRole || fallbackAgyMeta?.callerRole || '';
 
-  const initialGitRoot = detectGitRoot(resolvedCwd);
+  // #10: Distinguish confirmed non-git directory from Git probe errors for write resume admission
+  const worktreeProbe = resolvePhysicalWorktreeRootDetailed(resolvedCwd, {
+    runGitSync: internalOptions.runGitSync,
+  });
+  const isWriter = effectiveSandbox !== 'read-only';
+  if (!worktreeProbe.ok && isWriter) {
+    return {
+      ok: false,
+      sessionId,
+      errorCode: worktreeProbe.errorCode || 'ERR_GIT_ROOT_PROBE_FAILED',
+      error:
+        worktreeProbe.error ||
+        `Unable to verify Git repository root for ${resolvedCwd}; refusing write resume admission.`,
+    };
+  }
+  const initialGitRoot = worktreeProbe.ok ? worktreeProbe.gitRoot : null;
   const isGit = Boolean(initialGitRoot);
-  const physicalWorktreeRoot = resolvePhysicalWorktreeRoot(resolvedCwd);
+  const physicalWorktreeRoot = worktreeProbe.ok ? worktreeProbe.root : resolvedCwd;
 
   // Warm owner start time outside admission lock
   const ownerStartTime = await ensureCurrentProcessStartTimeAsync();
 
-  // Unified cross-process admission check (checks ERR_SESSION_BUSY, ERR_SLOTS_FULL, ERR_WORKTREE_BUSY)
+  // Unified cross-process admission check (checks ERR_SLOTS_FULL, ERR_SESSION_BUSY, ERR_WORKTREE_BUSY)
   const admission = admitStartingJob({
     mode: 'resume',
     sessionId,
@@ -8405,11 +9407,11 @@ export async function dispatchCodexResume(rawParams = {}) {
   const runId = crypto.randomUUID();
   const leaseExpiresAtMs = Date.now() + timeoutMs + LEASE_GRACE_MS;
   const isAsyncMode = waitSeconds !== undefined;
+  const waitDeadlineMs = isAsyncMode && waitSeconds > 0 ? Date.now() + waitSeconds * 1000 : 0;
 
   // Acquire per-session lock to validate state machine and claim run lease atomically
   let priorTotals = null;
   let priorRolloutTurnCount = null;
-  let beforeSnap;
 
   try {
     withSessionLock(sessionId, () => {
@@ -8490,8 +9492,6 @@ export async function dispatchCodexResume(rawParams = {}) {
       binding.updatedAt = startedAt;
       saveBindingAtomic(binding);
     });
-
-    beforeSnap = captureWorkspaceSnapshot(resolvedCwd);
   } catch (err) {
     // Release starting job slot if pre-spawn session validation fails
     entry.job.status = 'failed';
@@ -8521,8 +9521,54 @@ export async function dispatchCodexResume(rawParams = {}) {
   if (effort) args.push('-c', `model_reasoning_effort=${effort}`);
   args.push(sessionId, '-');
 
+  const captureBeforeSnapshotFn =
+    typeof internalOptions.captureBeforeSnapshot === 'function'
+      ? internalOptions.captureBeforeSnapshot
+      : (dir) => captureWorkspaceSnapshotAsync(dir, { knownGitRoot: initialGitRoot });
+
   const runPromise = (async () => {
+    const stopCancelWatcher = startOwnerRemoteCancelWatcher(entry);
     try {
+      const beforeSnap = await captureBeforeSnapshotFn(resolvedCwd);
+
+      const preSpawnDisk = loadJob(jobId);
+      if (
+        entry.cancelRequested ||
+        preSpawnDisk?.cancelRequestedAt ||
+        preSpawnDisk?.status === 'cancelled' ||
+        (!isAsyncMode && signal?.aborted)
+      ) {
+        entry.cancelRequested = true;
+        clearBindingRunningIfMatchingPid(sessionId, process.pid);
+        const nowIso = new Date().toISOString();
+        entry.job.status = 'cancelled';
+        entry.job.completedAt = nowIso;
+        entry.job.durationMs = computeJobElapsedMs(entry.job);
+        entry.job.error = preSpawnDisk?.error || 'Cancelled before process spawn';
+        entry.settled = true;
+        persistJobEntry(entry, { allowOverwriteCancelled: true });
+        entry.result = {
+          ok: false,
+          jobId,
+          status: 'cancelled',
+          sessionId,
+          title: effectiveTitle,
+          cwd: resolvedCwd,
+          worktreeRoot: entry.job.worktreeRoot || null,
+          finalMessage: '',
+          filesChanged: [],
+          unattributedChanges: [],
+          attribution: 'snapshot',
+          snapshotComplete: false,
+          usage: null,
+          cumulativeUsage: null,
+          durationMs: entry.job.durationMs,
+          exitCode: 130,
+          error: entry.job.error,
+        };
+        return entry.result;
+      }
+
       const runRes = await runCodexJsonlProcess({
         bin,
         args,
@@ -8534,8 +9580,10 @@ export async function dispatchCodexResume(rawParams = {}) {
           entry.spawned = true;
           entry.child = handle?.child || null;
           entry.cancel = handle?.cancel || null;
+          entry.setPidStartTime = handle?.setPidStartTime || null;
+          entry.isChildExited = handle?.isChildExited || null;
           const disk = loadJob(jobId);
-          if (entry.cancelRequested || disk?.status === 'cancelled') {
+          if (entry.cancelRequested || disk?.cancelRequestedAt || disk?.status === 'cancelled') {
             entry.cancelRequested = true;
             entry.job.pid = pid;
             try {
@@ -8824,6 +9872,7 @@ export async function dispatchCodexResume(rawParams = {}) {
       }
       return entry.result;
     } finally {
+      stopCancelWatcher();
       entry.settled = true;
       try {
         fs.rmSync(tmpLastMsg, { force: true });
@@ -8842,13 +9891,11 @@ export async function dispatchCodexResume(rawParams = {}) {
     return entry.result;
   }
 
-  if (!entry.spawned) {
-    await runPromise;
-    if (entry.error) throw entry.error;
-    return entry.result;
-  }
-
   if (waitSeconds === 0) {
+    if (entry.settled) {
+      if (entry.error) throw entry.error;
+      return entry.result;
+    }
     return {
       ok: true,
       status: entry.job.status === 'starting' ? 'running' : entry.job.status,
@@ -8858,7 +9905,11 @@ export async function dispatchCodexResume(rawParams = {}) {
     };
   }
 
-  const finishedInWindow = await waitForJobOrTimeout(entry, waitSeconds, waitSignal);
+  const finishedInWindow = await waitForJobOrTimeoutMs(
+    entry,
+    Math.max(0, waitDeadlineMs - Date.now()),
+    waitSignal,
+  );
   if (finishedInWindow) {
     if (entry.error) throw entry.error;
     return entry.result;
@@ -8866,7 +9917,7 @@ export async function dispatchCodexResume(rawParams = {}) {
 
   return {
     ok: true,
-    status: entry.job.status,
+    status: entry.job.status === 'starting' ? 'running' : entry.job.status,
     jobId,
     sessionId,
     title: effectiveTitle,
@@ -8875,51 +9926,57 @@ export async function dispatchCodexResume(rawParams = {}) {
 
 export async function archiveCodexSession(sessionId, { signal } = {}) {
   assertValidSessionId(sessionId);
-  const activeForSession = findActiveJobsForSession(sessionId);
-  if (activeForSession.length > 0) {
+  const ownerStartTime = await ensureCurrentProcessStartTimeAsync();
+  // #8: Atomically verify no active job AND reserve session maintenance guard inside admission lock
+  const maint = acquireSessionMaintenance(sessionId, 'archive', ownerStartTime);
+  if (!maint.ok) {
     return {
       ok: false,
       sessionId,
-      errorCode: 'ERR_SESSION_HAS_ACTIVE_JOB',
-      error: `Session ${sessionId} has an active job (${activeForSession[0].jobId}); wait for completion or cancel it with codex_cancel before archiving.`,
-      conflictingJobs: activeForSession.map(toConflictingJobSummary),
+      errorCode: maint.errorCode,
+      error: maint.error,
+      ...(maint.conflictingJobs ? { conflictingJobs: maint.conflictingJobs } : {}),
     };
   }
 
-  const priorBinding = loadBinding(sessionId);
-  const ownerConvId = priorBinding?.agyConversationId || priorBinding?.agyRootConversationId || '';
-  const bin = requireCodexCliBinary();
-  const res = await execCodexAsync(bin, ['archive', sessionId], { timeoutMs: 30000, signal });
+  try {
+    const priorBinding = loadBinding(sessionId);
+    const ownerConvId = priorBinding?.agyConversationId || priorBinding?.agyRootConversationId || '';
+    const bin = requireCodexCliBinary();
+    const res = await execCodexAsync(bin, ['archive', sessionId], { timeoutMs: 30000, signal });
 
-  if (res.ok) {
-    withSessionLock(sessionId, () => {
-      const existing = loadBinding(sessionId);
-      if (existing && !existing.deleted) {
-        const now = new Date().toISOString();
-        existing.state = 'archived';
-        existing.running = false;
-        existing.activeRunId = null;
-        existing.runningPid = null;
-        existing.leaseExpiresAtMs = null;
-        existing.archived = true;
-        existing.archivedAt = now;
-        existing.revision = (existing.revision || 0) + 1;
-        existing.updatedAt = now;
-        saveBindingAtomic(existing);
-      }
-    });
+    if (res.ok) {
+      withSessionLock(sessionId, () => {
+        const existing = loadBinding(sessionId);
+        if (existing && !existing.deleted) {
+          const now = new Date().toISOString();
+          existing.state = 'archived';
+          existing.running = false;
+          existing.activeRunId = null;
+          existing.runningPid = null;
+          existing.leaseExpiresAtMs = null;
+          existing.archived = true;
+          existing.archivedAt = now;
+          existing.revision = (existing.revision || 0) + 1;
+          existing.updatedAt = now;
+          saveBindingAtomic(existing);
+        }
+      });
+    }
+
+    const callerSnapshot = getCallerActiveSessionsSnapshot(ownerConvId);
+    return {
+      ok: res.ok,
+      sessionId,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      activeSessionCount: callerSnapshot.activeSessionCount,
+      activeSessions: callerSnapshot.activeSessions,
+    };
+  } finally {
+    releaseSessionMaintenance(sessionId, maint.maintId);
   }
-
-  const callerSnapshot = getCallerActiveSessionsSnapshot(ownerConvId);
-  return {
-    ok: res.ok,
-    sessionId,
-    exitCode: res.exitCode,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    activeSessionCount: callerSnapshot.activeSessionCount,
-    activeSessions: callerSnapshot.activeSessions,
-  };
 }
 
 /**
@@ -8933,126 +9990,132 @@ export async function archiveCodexSession(sessionId, { signal } = {}) {
  */
 export async function deleteCodexSession(sessionId, { signal } = {}) {
   assertValidSessionId(sessionId);
-  const activeForSession = findActiveJobsForSession(sessionId);
-  if (activeForSession.length > 0) {
+  const ownerStartTime = await ensureCurrentProcessStartTimeAsync();
+  // #8: Atomically verify no active job AND reserve session maintenance guard inside admission lock
+  const maint = acquireSessionMaintenance(sessionId, 'delete', ownerStartTime);
+  if (!maint.ok) {
     return {
       ok: false,
-      status: 'session-has-active-job',
+      status: maint.errorCode === 'ERR_SESSION_HAS_ACTIVE_JOB' ? 'session-has-active-job' : 'session-busy',
       sessionId,
-      errorCode: 'ERR_SESSION_HAS_ACTIVE_JOB',
-      error: `Session ${sessionId} has an active job (${activeForSession[0].jobId}); wait for completion or cancel it with codex_cancel before deleting.`,
-      conflictingJobs: activeForSession.map(toConflictingJobSummary),
+      errorCode: maint.errorCode,
+      error: maint.error,
+      ...(maint.conflictingJobs ? { conflictingJobs: maint.conflictingJobs } : {}),
       nativeDeleted: false,
       bindingDeleted: false,
       cleanupPending: false,
     };
   }
 
-  const priorBinding = loadBinding(sessionId);
-  const ownerConvId = priorBinding?.agyConversationId || priorBinding?.agyRootConversationId || '';
-  const bin = requireCodexCliBinary();
-  const res = await execCodexAsync(bin, ['delete', '--force', sessionId], {
-    timeoutMs: 30000,
-    signal,
-  });
+  try {
+    const priorBinding = loadBinding(sessionId);
+    const ownerConvId = priorBinding?.agyConversationId || priorBinding?.agyRootConversationId || '';
+    const bin = requireCodexCliBinary();
+    const res = await execCodexAsync(bin, ['delete', '--force', sessionId], {
+      timeoutMs: 30000,
+      signal,
+    });
 
-  if (res.timedOut) {
-    return {
-      ok: false,
-      status: 'timeout-unverified',
-      sessionId,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      nativeDeleted: null,
-      bindingDeleted: false,
-      cleanupPending: false,
-    };
-  }
-
-  if (res.cancelled) {
-    return {
-      ok: false,
-      status: 'cancelled-unverified',
-      sessionId,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      nativeDeleted: null,
-      bindingDeleted: false,
-      cleanupPending: false,
-    };
-  }
-
-  if (!res.ok) {
-    return {
-      ok: false,
-      status: 'native-delete-failed',
-      sessionId,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      nativeDeleted: false,
-      bindingDeleted: false,
-      cleanupPending: false,
-    };
-  }
-
-  let cleanupRes = { ok: true, existed: false, error: null };
-  withSessionLock(sessionId, () => {
-    // Blocker #5: Persist durable tombstone FIRST so late-finishing runs can NEVER resurrect the deleted binding
-    writeSessionTombstone(sessionId);
-    cleanupRes = removeBindingFileStrict(sessionId);
-    if (!cleanupRes.ok) {
-      // Write tombstone so session stays hidden and cannot be resurrected while cleanup is pending
-      try {
-        const existing = loadBinding(sessionId);
-        if (existing) {
-          existing.state = 'deleted';
-          existing.deleted = true;
-          existing.archived = true;
-          existing.running = false;
-          existing.activeRunId = null;
-          existing.runningPid = null;
-          existing.leaseExpiresAtMs = null;
-          existing.cleanupPending = true;
-          existing.revision = (existing.revision || 0) + 1;
-          existing.updatedAt = new Date().toISOString();
-          saveBindingAtomic(existing);
-        }
-      } catch {
-        // ignore
-      }
+    if (res.timedOut) {
+      return {
+        ok: false,
+        status: 'timeout-unverified',
+        sessionId,
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        nativeDeleted: null,
+        bindingDeleted: false,
+        cleanupPending: false,
+      };
     }
-  });
 
-  if (!cleanupRes.ok) {
+    if (res.cancelled) {
+      return {
+        ok: false,
+        status: 'cancelled-unverified',
+        sessionId,
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        nativeDeleted: null,
+        bindingDeleted: false,
+        cleanupPending: false,
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: 'native-delete-failed',
+        sessionId,
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        nativeDeleted: false,
+        bindingDeleted: false,
+        cleanupPending: false,
+      };
+    }
+
+    let cleanupRes = { ok: true, existed: false, error: null };
+    withSessionLock(sessionId, () => {
+      // Blocker #5: Persist durable tombstone FIRST so late-finishing runs can NEVER resurrect the deleted binding
+      writeSessionTombstone(sessionId);
+      cleanupRes = removeBindingFileStrict(sessionId);
+      if (!cleanupRes.ok) {
+        // Write tombstone so session stays hidden and cannot be resurrected while cleanup is pending
+        try {
+          const existing = loadBinding(sessionId);
+          if (existing) {
+            existing.state = 'deleted';
+            existing.deleted = true;
+            existing.archived = true;
+            existing.running = false;
+            existing.activeRunId = null;
+            existing.runningPid = null;
+            existing.leaseExpiresAtMs = null;
+            existing.cleanupPending = true;
+            existing.revision = (existing.revision || 0) + 1;
+            existing.updatedAt = new Date().toISOString();
+            saveBindingAtomic(existing);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    });
+
+    if (!cleanupRes.ok) {
+      return {
+        ok: false,
+        status: 'local-cleanup-pending',
+        sessionId,
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        error: cleanupRes.error,
+        nativeDeleted: true,
+        bindingDeleted: false,
+        cleanupPending: true,
+      };
+    }
+
+    const callerSnapshot = getCallerActiveSessionsSnapshot(ownerConvId);
     return {
-      ok: false,
-      status: 'local-cleanup-pending',
+      ok: true,
+      status: 'completed',
       sessionId,
       exitCode: res.exitCode,
       stdout: res.stdout,
       stderr: res.stderr,
-      error: cleanupRes.error,
       nativeDeleted: true,
-      bindingDeleted: false,
-      cleanupPending: true,
+      bindingDeleted: cleanupRes.existed,
+      cleanupPending: false,
+      activeSessionCount: callerSnapshot.activeSessionCount,
+      activeSessions: callerSnapshot.activeSessions,
     };
+  } finally {
+    releaseSessionMaintenance(sessionId, maint.maintId);
   }
-
-  const callerSnapshot = getCallerActiveSessionsSnapshot(ownerConvId);
-  return {
-    ok: true,
-    status: 'completed',
-    sessionId,
-    exitCode: res.exitCode,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    nativeDeleted: true,
-    bindingDeleted: cleanupRes.existed,
-    cleanupPending: false,
-    activeSessionCount: callerSnapshot.activeSessionCount,
-    activeSessions: callerSnapshot.activeSessions,
-  };
 }
