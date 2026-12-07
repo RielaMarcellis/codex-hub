@@ -890,17 +890,23 @@ async function main() {
       assert.ok(gitignoreText.includes('.env') && gitignoreText.includes('node_modules/'), '.gitignore missing hygiene patterns');
 
       const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
-      assert.ok(readme.includes('X-Sidecar-Token') && readme.includes('.codex-hub-manifest.json'));
       assert.ok(readme.includes('22.13') && readme.includes('v24') && readme.includes('MIT License'));
-      assert.ok(
-        readme.includes('codex_wait') && readme.includes('codex_cancel') && readme.includes('unattributedChanges'),
-        'README.md missing 8-tool async orchestration documentation',
-      );
+      assert.ok(readme.includes('./docs/ARCHITECTURE.md'), 'README.md must link to ./docs/ARCHITECTURE.md');
       assert.ok(
         !/[A-Z]:\\Users\\[^\\\s`"']+|\/Users\/[^/\s`"']+\/|\b[A-Z]:\\Project\\/i.test(readme),
         'README.md must not contain hardcoded personal user or drive paths',
       );
-      return `name=${pluginJson.name}, v${pluginJson.version}, LICENSE+gitignore, pure SKILL.md (${skillLines.length} lines, 9 tools, 0 UI prose) & clean README verified`;
+      const archDoc = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'ARCHITECTURE.md'), 'utf8');
+      assert.ok(archDoc.includes('X-Sidecar-Token') && archDoc.includes('.codex-hub-manifest.json'));
+      assert.ok(
+        archDoc.includes('codex_wait') && archDoc.includes('codex_cancel') && archDoc.includes('unattributedChanges'),
+        'docs/ARCHITECTURE.md missing async orchestration technical documentation',
+      );
+      assert.ok(
+        !/[A-Z]:\\Users\\[^\\\s`"']+|\/Users\/[^/\s`"']+\/|\b[A-Z]:\\Project\\/i.test(archDoc),
+        'docs/ARCHITECTURE.md must not contain hardcoded personal user or drive paths',
+      );
+      return `name=${pluginJson.name}, v${pluginJson.version}, LICENSE+gitignore, pure SKILL.md (${skillLines.length} lines, 9 tools, 0 UI prose) & clean README/ARCHITECTURE verified`;
     });
 
     await runCheck('1.Static', 'mcp_config.json strict JSON & timeoutSeconds > 1200 (P1-11)', () => {

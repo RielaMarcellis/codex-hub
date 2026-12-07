@@ -1,12 +1,13 @@
 ---
 name: codex-hub
 description: >-
-  Delegate scoped coding, test writing, refactoring, or native read-only code review to the
-  local headless OpenAI Codex CLI through the 9 codex_hub MCP tools, supporting native ~/.codex
-  sessions, session forking, image attachments, and parallel async jobs. Use when the user asks
-  to involve Codex, when an independent review of a multi-file or security-sensitive change is
-  useful, when a bug has resisted two fix attempts, or when an approved plan has independent
-  tasks. Do not use for changes that depend on Antigravity host internals or require user decisions.
+  Autonomously evaluate Token ROI and delegate high-value scoped coding, test writing, parallel
+  worktree modules, or anti-anchoring read-only code review to the local headless OpenAI Codex CLI
+  via the 9 codex_hub MCP tools (with native ~/.codex warm-cache resume, session forking, image
+  attachments, and async parallel jobs). Proactively invoke when heterogeneous second-opinion
+  review, stubborn-bug diagnosis, warm-cache rework, or clean-boundary parallelization yields clear
+  quality/speed gain; skip Codex on trivial single-file edits, host-coupled Antigravity changes, or
+  tasks requiring user decisions.
 ---
 
 # Codex Hub 工具契约（9 工具）
