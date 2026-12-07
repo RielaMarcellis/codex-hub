@@ -1,7 +1,7 @@
 {
   "name": "codex-hub",
   "displayName": "Codex Hub · 原生会话调度台",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "以 LLM + Harness 理念让 Antigravity 自主判断何时、如何协同本机无头 OpenAI codex-cli：按价值与 Token ROI 主动分工（异构去锚定审查、并行工作树开发、热缓存续聊与原地分叉），配 OS 级 SQLite 写锁与三栏可视化监工台。",
   "logo": "assets/logo.svg",
   "author": {

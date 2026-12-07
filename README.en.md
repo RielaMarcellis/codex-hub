@@ -4,7 +4,7 @@
 
 **Not another CLI wrapper waiting for hand-held commands — Codex Hub pairs LLM autonomous judgment with a rock-solid Harness so Google Antigravity decides *when* and *how* to collaborate with your local OpenAI Codex for maximum leverage without wasting tokens.**
 
-> **Windows Public Preview (`v0.2.1`)** — Tested on Windows 11 + Node.js `v24` + Codex CLI (macOS / Linux paths are built in but not yet hardware-verified). Zero third-party npm dependencies, zero patches to Antigravity's client, and safe across host updates.
+> **Windows Public Preview (`v0.2.2`)** — Tested on Windows 11 + Node.js `v24` + Codex CLI (macOS / Linux paths are built in but not yet hardware-verified). Zero third-party npm dependencies, zero patches to Antigravity's client, and safe across host updates.
 
 ---
 
@@ -26,7 +26,8 @@ Once installed, you don't need to memorize rules or babysit dispatch. Antigravit
 | Situation | What Antigravity Decides | Why It Pays Off & Saves Tokens |
 | :--- | :--- | :--- |
 | **Copy tweaks, single-file fixes, obvious bugs, or host/design decisions needing your input** | **Handles it directly — skips Codex** | Avoids cold-start and handoff overhead; never wastes tokens just to look "multi-agent" |
-| **Complex concurrency/security changes, or a stubborn bug after two failed fixes** | **Proactively runs an independent read-only Codex review without leaking its own hypothesis** | Cross-family review breaks confirmation bias; anti-anchoring prompts catch the real root cause on the first pass |
+| **Deep multi-step reasoning, math proofs, complex algorithms, or low-level kernel/operator optimization** | **Proactively asks Codex for optimization strategies or delegates the heavy lifting outright** | Plays to Codex's strength on hard reasoning and performance bottlenecks when a single model hits a wall |
+| **Complex concurrency/security changes, or a stubborn bug after two failed fixes** | **Runs a blind, threat-model-bounded read-only Codex review capped to the top 3–5 real issues** | Breaks confirmation bias while filtering out over-defensive security theater and unnecessary code bloat |
 | **Cleanly scoped submodules, test suites, or refactors inside a larger feature** | **Sets an explicit file allowlist, dispatches Codex in parallel, and keeps working on another track** | Up to 3 concurrent jobs without stepping on each other; out-of-scope edits are caught automatically on return |
 | **Missing edge cases on rework, or comparing an alternative Plan B** | **Resumes the warm session or forks a parallel branch; cancels fast if a run drifts** | Reuses Prompt Cache to slash repeated input tokens instead of restarting cold or arguing in a polluted thread |
 
@@ -36,9 +37,9 @@ Once installed, you don't need to memorize rules or babysit dispatch. Antigravit
 
 Autonomy only works with hard boundaries. The Harness enforces 4 guardrails on every run:
 
-- **No File Collisions**: OS-level write locks prevent two jobs from colliding in the same worktree, and out-of-scope edits are intercepted immediately on completion.
-- **No Blind Compliance**: Codex acts as a peer advisor, not an authority — Antigravity verifies findings against source code and real execution before deciding what to adopt.
-- **Token-Smart by Default**: Prefers warm-cache resumes, lightweight diff-only reviews, disposable checks when no history is needed, and minimal file-reference prompts.
+- **No File Collisions**: Freezes shared interfaces before parallel worktree splits, enforces OS-level write locks and file-scope reconciliation, merges sequentially behind tests, and supports aligned checkpoint rollbacks plus repeated-error circuit breaking.
+- **No Blind Compliance**: Codex is a peer advisor, not an authority — reviews stay narrative-blind (supporting blind diff reconstruction), and every finding must pass source verification, anti-over-defense checks, and real execution before adoption.
+- **Token-Smart by Default**: Strictly one-level flat progressive disclosure — always-on rules stay ultra-lean (**~2.1 KB**) while session listing trims payload size by **90%**, preserving Prompt Cache without pre-stuffing code dumps or masking raw error traces.
 - **Full Transparency**: Antigravity states its reason and cost choice in one line before proactively invoking Codex, and the sidecar panel shows live progress, conversations, cache hit rates, and Git diffs at a glance.
 
 ---
@@ -119,7 +120,8 @@ Uninstall via AGY Market, or delete `~/.gemini/config/plugins/codex-hub`.
 
 ---
 
-## Developer Docs & License
+## Developer Docs, References & License
 
 - For system architecture, the 9 MCP tool contracts, concurrency/security boundaries, and offline test commands, see **[Architecture & Developer Reference](./docs/ARCHITECTURE.md)** *(Chinese)*.
+- For the 2025–2027 peer-reviewed research foundations behind Codex Hub's progressive disclosure, anti-anchoring review, caching, and parallel recovery design, see **[Research Foundations & References](./docs/REFERENCES.md)**.
 - Released under the **[MIT License](./LICENSE)**.

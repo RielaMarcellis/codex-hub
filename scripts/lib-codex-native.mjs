@@ -2232,7 +2232,9 @@ export function validateCancelParams(raw = {}) {
   return { jobId };
 }
 
-const LIST_ALLOWED_KEYS = new Set(['agyConversationId', 'scope']);
+const LIST_ALLOWED_KEYS = new Set(['agyConversationId', 'scope', 'includeArchived', 'limit']);
+export const DEFAULT_LIST_LIMIT = 20;
+export const MAX_LIST_LIMIT = 50;
 
 export function validateListParams(raw = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -2245,13 +2247,33 @@ export function validateListParams(raw = {}) {
     'agyConversationId',
     128,
   );
-  const scope = raw.scope === undefined ? 'all' : raw.scope;
+  const scope =
+    raw.scope === undefined ? (agyConversationId ? 'current' : 'all') : raw.scope;
   if (typeof scope !== 'string' || !ALLOWED_LIST_SCOPES.has(scope)) {
     throw new Error(
       `Invalid scope "${String(scope)}". Allowed: ${[...ALLOWED_LIST_SCOPES].join(', ')}`,
     );
   }
-  return { agyConversationId, scope };
+  const includeArchived = validateOptionalBoolean(
+    raw.includeArchived,
+    'includeArchived',
+    false,
+  );
+  let limit = DEFAULT_LIST_LIMIT;
+  if (raw.limit !== undefined) {
+    if (
+      typeof raw.limit !== 'number' ||
+      !Number.isInteger(raw.limit) ||
+      raw.limit < 1 ||
+      raw.limit > MAX_LIST_LIMIT
+    ) {
+      throw new Error(
+        `Invalid limit "${String(raw.limit)}". Must be an integer between 1 and ${MAX_LIST_LIMIT}`,
+      );
+    }
+    limit = raw.limit;
+  }
+  return { agyConversationId, scope, includeArchived, limit };
 }
 
 export function validateSessionIdOnlyParams(raw = {}, label = 'session') {
@@ -8116,7 +8138,7 @@ export function getActiveDashboardState(currentConversationId) {
 
   aliveSessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   archivedSessionsRaw.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
-  const archivedSessions = archivedSessionsRaw.slice(0, 30).map((s) => ({
+  const archivedSessions = archivedSessionsRaw.slice(0, 50).map((s) => ({
     sessionId: s.sessionId,
     title: s.title,
     cwd: s.cwd,
@@ -8233,6 +8255,138 @@ export function getActiveDashboardState(currentConversationId) {
       sqliteError: nativeRes.error,
     },
   };
+}
+
+function toCompactListSession(s, { includeGroup = false } = {}) {
+  const item = {
+    sessionId: s.sessionId,
+    title: s.title,
+    cwd: s.cwd,
+    sandbox: s.sandbox,
+    caller: formatCompactCallerTag(s.agyCallerKind, s.agyCallerRole),
+    turns: s.turnCount,
+    running: Boolean(s.running),
+    ...(s.forkedFromSessionId ? { forkedFrom: s.forkedFromSessionId } : {}),
+    ...(s.lastReviewVerdict ? { reviewVerdict: s.lastReviewVerdict } : {}),
+    updatedAt: s.updatedAt,
+  };
+  if (includeGroup) {
+    item.agyConversationId = s.agyRootConversationId || s.agyConversationId || 'unbound';
+    if (s.agyConversationTitle) item.agyConversationTitle = s.agyConversationTitle;
+  }
+  return item;
+}
+
+function toCompactArchivedSession(s, { includeGroup = false } = {}) {
+  const item = {
+    sessionId: s.sessionId,
+    title: s.title,
+    cwd: s.cwd,
+    sandbox: s.sandbox,
+    caller: formatCompactCallerTag(s.agyCallerKind, s.agyCallerRole),
+    turns: s.turnCount,
+    updatedAt: s.updatedAt,
+  };
+  if (includeGroup) {
+    item.agyConversationId = s.agyRootConversationId || s.agyConversationId || 'unbound';
+    if (s.agyConversationTitle) item.agyConversationTitle = s.agyConversationTitle;
+  }
+  return item;
+}
+
+export function shapeCompactListPayload(state, jobs, validated) {
+  const scope = validated?.scope === 'current' ? 'current' : 'all';
+  const includeArchived = Boolean(validated?.includeArchived);
+  const limit = Math.max(1, Math.min(Number(validated?.limit) || DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT));
+  const convId = state.currentConversationId || null;
+
+  const ready = Boolean(state.setupStatus?.ready);
+  const latestResumable = state.latestResumable
+    ? {
+        sessionId: state.latestResumable.sessionId,
+        title: state.latestResumable.title,
+        cwd: state.latestResumable.cwd,
+        sandbox: state.latestResumable.sandbox,
+        turns: state.latestResumable.turnCount,
+      }
+    : null;
+
+  const allArchived = Array.isArray(state.archivedSessions) ? state.archivedSessions : [];
+  const resolvedRootId =
+    convId
+      ? resolveAgyLocalMetadata(convId)?.rootConversationId || convId
+      : null;
+  const scopedArchived =
+    scope === 'current' && convId
+      ? allArchived.filter(
+          (s) =>
+            s.agyRootConversationId === convId ||
+            s.agyConversationId === convId ||
+            (resolvedRootId && s.agyRootConversationId === resolvedRootId),
+        )
+      : scope === 'current'
+        ? []
+        : allArchived;
+  const archivedCount =
+    scope === 'current'
+      ? scopedArchived.length
+      : Number(state.stats?.archivedCount ?? allArchived.length);
+
+  const base = {
+    ok: true,
+    scope,
+    ready,
+    ...(!ready && state.setupStatus?.reasonCode ? { reasonCode: state.setupStatus.reasonCode } : {}),
+    currentConversationId: convId,
+    stale: Boolean(state.stale),
+    sqliteStatus: state.sqliteStatus,
+    ...(state.sqliteError ? { sqliteError: state.sqliteError } : {}),
+    latestResumable,
+  };
+
+  if (scope === 'current') {
+    const rawCurrent = Array.isArray(state.currentSessions) ? state.currentSessions : [];
+    const currentSessions = rawCurrent.slice(0, limit).map((s) => toCompactListSession(s));
+    base.currentSessions = currentSessions;
+    base.truncated = rawCurrent.length > currentSessions.length;
+  } else {
+    const seen = new Set();
+    const flatAlive = [];
+    for (const g of Array.isArray(state.agyGroups) ? state.agyGroups : []) {
+      for (const s of Array.isArray(g.sessions) ? g.sessions : []) {
+        if (!seen.has(s.sessionId)) {
+          seen.add(s.sessionId);
+          flatAlive.push(s);
+        }
+      }
+    }
+    flatAlive.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+    const sessions = flatAlive
+      .slice(0, limit)
+      .map((s) => toCompactListSession(s, { includeGroup: true }));
+    base.sessions = sessions;
+    base.truncated = flatAlive.length > sessions.length;
+  }
+
+  base.archivedCount = archivedCount;
+  if (includeArchived) {
+    const archivedSlice = scopedArchived
+      .slice(0, limit)
+      .map((s) => toCompactArchivedSession(s, { includeGroup: scope === 'all' }));
+    base.archivedSessions = archivedSlice;
+    base.archivedTruncated = archivedCount > archivedSlice.length;
+  }
+
+  base.jobs = Array.isArray(jobs) ? jobs : [];
+  base.stats = {
+    currentCount: Number(state.stats?.currentCount || 0),
+    totalAlive: Number(state.stats?.totalAlive || 0),
+    runningCount: Number(state.stats?.runningCount || 0),
+    archivedCount: Number(state.stats?.archivedCount || 0),
+    agyGroupCount: Number(state.stats?.agyGroupCount || 0),
+  };
+
+  return base;
 }
 
 export function getSessionDetail(sessionId) {

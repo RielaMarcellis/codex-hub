@@ -19,6 +19,7 @@ import {
   listActiveJobs,
   reconcileActiveJobs,
   runCodexDoctor,
+  shapeCompactListPayload,
   unarchiveCodexSession,
   validateArchiveParams,
   validateCancelParams,
@@ -34,7 +35,7 @@ import {
 
 const SERVER_INFO = {
   name: 'codex-hub',
-  version: '0.2.1',
+  version: '0.2.2',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -353,7 +354,7 @@ const TOOLS = [
   {
     name: 'codex_list',
     description:
-      'List active (alive, non-archived, non-deleted) Codex Hub sessions grouped by Antigravity conversation, merged with native ~/.codex/state_<N>.sqlite, plus active non-terminal jobs.',
+      'List active Codex Hub sessions as a compact single-level progressive index plus active jobs. Defaults to scope="current" when agyConversationId is given (otherwise "all"). Archived sessions are summarized as archivedCount unless includeArchived=true.',
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -366,13 +367,24 @@ const TOOLS = [
       properties: {
         agyConversationId: {
           type: 'string',
-          description: 'Optional Antigravity conversation ID to populate currentSessions.',
+          description: 'Optional Antigravity conversation ID to scope currentSessions and latestResumable.',
         },
         scope: {
           type: 'string',
           enum: ['all', 'current'],
-          default: 'all',
-          description: 'Return all active groups ("all") or only currentSessions ("current").',
+          description: 'Return only current conversation ("current", default when agyConversationId is set) or a flat cross-conversation index ("all", default when agyConversationId is omitted).',
+        },
+        includeArchived: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, expands archivedSessions (capped by limit); when false (default), returns only archivedCount.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 20,
+          description: 'Maximum active (and archived when expanded) sessions returned (1..50, default 20).',
         },
       },
     },
@@ -592,21 +604,7 @@ async function handleToolCall(name, args = {}, signal) {
             : []
           : listActiveJobs();
       const state = getActiveDashboardState(validated.agyConversationId);
-      if (validated.scope === 'current') {
-        return formatToolResult({
-          ok: true,
-          currentConversationId: state.currentConversationId,
-          stale: state.stale,
-          sqliteStatus: state.sqliteStatus,
-          currentSessions: state.currentSessions,
-          latestResumable: state.latestResumable || null,
-          archivedSessions: state.archivedSessions || [],
-          jobs,
-          stats: state.stats,
-          codexStatus: state.codexStatus,
-        });
-      }
-      return formatToolResult({ ok: true, ...state, jobs });
+      return formatToolResult(shapeCompactListPayload(state, jobs, validated));
     }
     case 'codex_archive': {
       const { sessionId, unarchive } = validateArchiveParams(args);

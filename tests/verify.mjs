@@ -839,11 +839,13 @@ async function main() {
       assert.ok(logo.includes('viewBox="0 0 64 64"'), 'Expected viewBox="0 0 64 64"');
 
       const agentsMd = fs.readFileSync(path.join(REPO_ROOT, 'rules', 'AGENTS.md'), 'utf8');
+      const agentsBytes = Buffer.byteLength(agentsMd, 'utf8');
       assert.ok(!agentsMd.trimStart().startsWith('---'), 'rules/AGENTS.md must NOT have YAML frontmatter');
+      assert.ok(agentsBytes <= 3200, `rules/AGENTS.md must stay lean (<= 3200 bytes for progressive disclosure), got ${agentsBytes}B`);
       assert.ok(agentsMd.includes('sandbox: "read-only"'), 'rules/AGENTS.md missing explicit read-only sandbox rule');
-      assert.ok(agentsMd.includes('agyConversationId') && agentsMd.includes('codex_resume') && agentsMd.includes('codex_archive'));
-      for (const asyncRuleToken of ['委派时机', 'waitSeconds', 'codex_wait', 'codex_cancel', 'ERR_SLOTS_FULL', 'ERR_WORKTREE_BUSY']) {
-        assert.ok(agentsMd.includes(asyncRuleToken), `rules/AGENTS.md missing async orchestration token: ${asyncRuleToken}`);
+      assert.ok(agentsMd.includes('agyConversationId') && agentsMd.includes('codex_resume') && agentsMd.includes('codex-hub'));
+      for (const coreRuleToken of ['Token ROI', 'Explicit Non-Goals', '反过度防御三问', 'unattributedChanges']) {
+        assert.ok(agentsMd.includes(coreRuleToken), `rules/AGENTS.md missing core routing/triage token: ${coreRuleToken}`);
       }
 
       const skillMd = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'codex-hub', 'SKILL.md'), 'utf8');
@@ -5366,6 +5368,157 @@ async function main() {
           }
 
           return 'codex_review (native + structured schema + parallel RO), fork, images, ephemeral, unarchive, latestResumable, standalone 403 & CLI verified';
+        },
+      );
+
+      // =========================================================================
+      // 15. Progressive Disclosure for codex_list (MCP & CLI)
+      // =========================================================================
+      await runCheck(
+        '15.ProgressiveList',
+        'codex_list single-level flat progressive disclosure: smart scope default, archivedCount-only default, includeArchived, limit/truncated & zero bloat',
+        async () => {
+          const pConvA = 'aaaa1111-1111-4111-8111-111111111111';
+          const pConvB = 'bbbb2222-2222-4222-8222-222222222222';
+          const sA1 = '11110000-0000-4000-8000-000000000001';
+          const sA2 = '11110000-0000-4000-8000-000000000002';
+          const sAArch = '11110000-0000-4000-8000-000000000003';
+          const sB1 = '22220000-0000-4000-8000-000000000001';
+          const sBArch = '22220000-0000-4000-8000-000000000002';
+          const allIds = [sA1, sA2, sAArch, sB1, sBArch];
+          const nowIso = new Date().toISOString();
+          const leaseEnd = Date.now() + 60000;
+
+          // Validation checks for new params
+          assert.equal(lib.validateListParams({}).scope, 'all');
+          assert.equal(lib.validateListParams({ agyConversationId: pConvA }).scope, 'current');
+          assert.equal(lib.validateListParams({ agyConversationId: pConvA }).includeArchived, false);
+          assert.equal(lib.validateListParams({ agyConversationId: pConvA }).limit, 20);
+          assert.throws(() => lib.validateListParams({ includeArchived: 'true' }), /boolean/i);
+          assert.throws(() => lib.validateListParams({ limit: 0 }), /limit/i);
+          assert.throws(() => lib.validateListParams({ limit: 51 }), /limit/i);
+          assert.throws(() => lib.validateListParams({ limit: '5' }), /limit/i);
+
+          try {
+            const seed = (sid, conv, convTitle, title, archived) => {
+              lib.saveBindingAtomic({
+                sessionId: sid,
+                title,
+                cwd: REPO_ROOT,
+                sandbox: 'read-only',
+                agyConversationId: conv,
+                agyRootConversationId: conv,
+                agyConversationTitle: convTitle,
+                running: !archived,
+                runningPid: archived ? null : process.pid,
+                leaseExpiresAtMs: archived ? null : leaseEnd,
+                archived,
+                state: archived ? 'archived' : 'active',
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                turns: [
+                  {
+                    turnIndex: 1,
+                    mode: 'run',
+                    prompt: 'LONG_PROMPT_PREVIEW_' + 'x'.repeat(200),
+                    finalMessage: 'LONG_RESPONSE_PREVIEW_' + 'y'.repeat(250),
+                    exitCode: 0,
+                  },
+                ],
+                filesTouched: [],
+              });
+              // Also insert native sqlite row so archivedSessions recognizes archived entries authoritatively
+              const dbPath = path.join(process.env.CODEX_HOME, 'state_5.sqlite');
+              const db = new DatabaseSync(dbPath);
+              try {
+                const nowMs = Date.now();
+                const nowSec = Math.floor(nowMs / 1000);
+                db.prepare(
+                  `INSERT OR REPLACE INTO threads (id, rollout_path, created_at, created_at_ms, updated_at, updated_at_ms, title, cwd, sandbox_policy, tokens_used, archived, model, reasoning_effort)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'read-only', 100, ?, 'gpt-mock', 'medium')`,
+                ).run(sid, path.join(process.env.CODEX_HOME, 'sessions', `${sid}.jsonl`), nowSec, nowMs, nowSec, nowMs, title, REPO_ROOT, archived ? 1 : 0);
+              } finally {
+                db.close();
+              }
+            };
+
+            seed(sA1, pConvA, 'Conv A', 'Active A1', false);
+            seed(sA2, pConvA, 'Conv A', 'Active A2', false);
+            seed(sAArch, pConvA, 'Conv A', 'Archived A', true);
+            seed(sB1, pConvB, 'Conv B', 'Active B1', false);
+            seed(sBArch, pConvB, 'Conv B', 'Archived B', true);
+
+            // 1. Default MCP call with agyConversationId -> scope="current", compact, no setupStatus/codexStatus/agyGroups/archivedSessions
+            const mcpCur = await mcp.callTool('codex_list', { agyConversationId: pConvA });
+            assert.equal(mcpCur.raw.isError, undefined);
+            const dCur = mcpCur.data;
+            assert.equal(dCur.ok, true);
+            assert.equal(dCur.scope, 'current');
+            assert.equal(typeof dCur.ready, 'boolean');
+            assert.equal('setupStatus' in dCur, false, 'MCP codex_list must omit bloated setupStatus');
+            assert.equal('codexStatus' in dCur, false, 'MCP codex_list must omit verbose codexStatus');
+            assert.equal('agyGroups' in dCur, false, 'scope=current must not return agyGroups');
+            assert.equal('archivedSessions' in dCur, false, 'default includeArchived=false must omit archivedSessions');
+            assert.equal(dCur.archivedCount, 1, 'scope=current archivedCount should count only convA archives');
+            assert.equal(dCur.currentSessions.length, 2);
+            assert.equal(dCur.truncated, false);
+            assert.equal('lastPromptPreview' in dCur.currentSessions[0], false, 'compact card must omit lastPromptPreview');
+            assert.equal('lastResponsePreview' in dCur.currentSessions[0], false, 'compact card must omit lastResponsePreview');
+
+            // 2. includeArchived=true with scope="current" expands ONLY convA archives
+            const mcpCurArch = await mcp.callTool('codex_list', { agyConversationId: pConvA, includeArchived: true });
+            assert.equal(mcpCurArch.data.archivedSessions.length, 1);
+            assert.equal(mcpCurArch.data.archivedSessions[0].sessionId, sAArch);
+            assert.equal(mcpCurArch.data.archivedTruncated, false);
+
+            // 3. scope="all" with limit=2 -> flat single-level sessions (no duplicate currentSessions/agyGroups), truncated=true
+            const mcpAllLim = await mcp.callTool('codex_list', { agyConversationId: pConvA, scope: 'all', limit: 2 });
+            assert.equal(mcpAllLim.data.scope, 'all');
+            assert.equal('currentSessions' in mcpAllLim.data, false, 'scope=all flat payload must not duplicate currentSessions');
+            assert.equal('agyGroups' in mcpAllLim.data, false, 'scope=all flat payload must not nest agyGroups');
+            assert.equal(mcpAllLim.data.sessions.length, 2);
+            assert.equal(mcpAllLim.data.truncated, true);
+            assert.ok(mcpAllLim.data.sessions[0].agyConversationId, 'flat all-scope items carry agyConversationId');
+            assert.equal('archivedSessions' in mcpAllLim.data, false);
+            assert.ok(mcpAllLim.data.archivedCount >= 2);
+
+            // 4. Dashboard getActiveDashboardState remains 100% full & untouched
+            const dashFull = lib.getActiveDashboardState(pConvA);
+            assert.ok(dashFull.setupStatus && dashFull.codexStatus && Array.isArray(dashFull.agyGroups) && Array.isArray(dashFull.archivedSessions));
+
+            // 5. CLI --include-archived --limit 1 --json works cleanly
+            const ctlOut = JSON.parse(
+              execFileSync(
+                process.execPath,
+                [path.join(REPO_ROOT, 'scripts', 'codex-ctl.mjs'), 'list', '--agy-conv', pConvA, '--include-archived', '--limit', '1', '--json'],
+                { encoding: 'utf8', windowsHide: true, timeout: 10000 },
+              ),
+            );
+            assert.equal(ctlOut.scope, 'current');
+            assert.equal(ctlOut.currentSessions.length, 1);
+            assert.equal(ctlOut.truncated, true);
+            assert.equal(ctlOut.archivedSessions.length, 1);
+
+            const fullBytes = Buffer.byteLength(JSON.stringify(dashFull), 'utf8');
+            const compactBytes = Buffer.byteLength(JSON.stringify(dCur), 'utf8');
+            const pctSaved = Math.round((1 - compactBytes / fullBytes) * 100);
+            assert.ok(compactBytes < fullBytes, `Expected compact (${compactBytes}B) < full (${fullBytes}B)`);
+
+            return `flat progressive codex_list verified: ${fullBytes}B -> ${compactBytes}B (-${pctSaved}%), smart scope, includeArchived, limit/truncated & Dashboard intact`;
+          } finally {
+            const dbPath = path.join(process.env.CODEX_HOME, 'state_5.sqlite');
+            const db = new DatabaseSync(dbPath);
+            try {
+              for (const sid of allIds) {
+                db.prepare('DELETE FROM threads WHERE id = ?').run(sid);
+              }
+            } finally {
+              db.close();
+            }
+            for (const sid of allIds) {
+              lib.deleteBindingFile(sid);
+            }
+          }
         },
       );
     } finally {

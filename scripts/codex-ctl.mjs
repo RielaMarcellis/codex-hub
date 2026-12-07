@@ -13,6 +13,7 @@ import {
   listActiveJobs,
   listDashboardJobs,
   runCodexDoctor,
+  shapeCompactListPayload,
   unarchiveCodexSession,
   validateCancelParams,
   validateListParams,
@@ -29,7 +30,7 @@ function printHelp() {
 
 Usage:
   node scripts/codex-ctl.mjs doctor [--json]
-  node scripts/codex-ctl.mjs list [--agy-conv <id>] [--scope all|current] [--json]
+  node scripts/codex-ctl.mjs list [--agy-conv <id>] [--scope all|current] [--include-archived] [--limit <1..50>] [--json]
   node scripts/codex-ctl.mjs jobs [--all] [--agy-conv <id>] [--json]
   node scripts/codex-ctl.mjs wait <jobId...> [--mode any|all] [--wait-seconds <0..120>] [--json]
   node scripts/codex-ctl.mjs cancel <jobId> [--json]
@@ -51,8 +52,8 @@ const COMMAND_FLAG_SPECS = {
     multi: new Set([]),
   },
   list: {
-    bool: new Set(['json', 'help', 'h']),
-    value: new Set(['agy-conv', 'agyConv', 'scope']),
+    bool: new Set(['json', 'include-archived', 'includeArchived', 'help', 'h']),
+    value: new Set(['agy-conv', 'agyConv', 'scope', 'limit']),
     multi: new Set([]),
   },
   jobs: {
@@ -461,9 +462,12 @@ async function main() {
         throw new Error(`Unexpected positional arguments for list: ${positional.join(' ')}`);
       }
       const effectiveAgyConv = resolveEffectiveAgyConvFlag(flags);
+      const rawLimit = flags.limit !== undefined ? Number(flags.limit) : undefined;
       const validated = validateListParams({
         ...(effectiveAgyConv ? { agyConversationId: effectiveAgyConv } : {}),
         ...(flags.scope !== undefined ? { scope: flags.scope } : {}),
+        ...(flags['include-archived'] || flags.includeArchived ? { includeArchived: true } : {}),
+        ...(rawLimit !== undefined ? { limit: rawLimit } : {}),
       });
       const state = getActiveDashboardState(validated.agyConversationId);
       const jobs =
@@ -472,22 +476,9 @@ async function main() {
             ? listActiveJobs({ agyConversationId: validated.agyConversationId })
             : []
           : listActiveJobs();
-      const output =
-        validated.scope === 'current'
-          ? {
-              currentConversationId: state.currentConversationId,
-              stale: state.stale,
-              sqliteStatus: state.sqliteStatus,
-              currentSessions: state.currentSessions,
-              latestResumable: state.latestResumable || null,
-              archivedSessions: state.archivedSessions || [],
-              jobs,
-              stats: state.stats,
-              codexStatus: state.codexStatus,
-            }
-          : { ...state, jobs };
-      if (asJson) console.log(JSON.stringify(output, null, 2));
-      else console.log(formatList(output, validated.scope));
+      const compactJson = shapeCompactListPayload(state, jobs, validated);
+      if (asJson) console.log(JSON.stringify(compactJson, null, 2));
+      else console.log(formatList({ ...state, jobs }, validated.scope));
       break;
     }
     case 'jobs': {
