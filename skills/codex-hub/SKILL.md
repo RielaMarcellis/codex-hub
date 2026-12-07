@@ -1,77 +1,67 @@
 ---
 name: codex-hub
 description: >-
-  Delegate scoped coding, test writing, refactoring, or read-only code review to the local
-  headless OpenAI Codex CLI through the 8 codex_hub MCP tools, supporting native ~/.codex
-  sessions and parallel async jobs. Use when the user asks to involve Codex, when an
-  independent read-only review of a multi-file or security-sensitive change is useful, when a
-  bug has resisted two fix attempts, or when an approved plan has independent tasks. Do not
-  use for changes that depend on Antigravity host internals or require user decisions.
+  Delegate scoped coding, test writing, refactoring, or native read-only code review to the
+  local headless OpenAI Codex CLI through the 9 codex_hub MCP tools, supporting native ~/.codex
+  sessions, session forking, image attachments, and parallel async jobs. Use when the user asks
+  to involve Codex, when an independent review of a multi-file or security-sensitive change is
+  useful, when a bug has resisted two fix attempts, or when an approved plan has independent
+  tasks. Do not use for changes that depend on Antigravity host internals or require user decisions.
 ---
 
-# Codex Hub 工具契约（8 工具）
+# Codex Hub 工具契约（9 工具）
 
-通过热驻留 stdio MCP (`codex_hub`) 直连本机无头 `codex-cli`（不经 `cmd.exe /c`），以原生 `~/.codex`（最高版本 `state_<N>.sqlite` + rollout JSONL）为唯一事实源。子进程 JSONL 在后台消费，仅返回精简 JSON；参数严格 camelCase，拒绝未知键、非法枚举与非布尔 `worktree`（如 `"false"`）。
+通过热驻留 stdio MCP (`codex_hub`) 直连本机无头 `codex-cli`（不经 `cmd.exe /c`），以原生 `~/.codex`（最高版本 `state_<N>.sqlite` + rollout JSONL）为唯一事实源。参数严格 camelCase，拒绝未知键、非法枚举与非布尔标志。
 
 ## MCP 工具接口
 
 ### 1. `codex_run`（`destructiveHint: true`, `openWorldHint: true`）
-- **参数**：必填 `cwd`、`prompt`；可选 `title`、`agyConversationId`、`agyConversationTitle`、`sandbox`（`"workspace-write"` 默认 / `"read-only"` / `"danger-full-access"`）、`model`、`effort`（`"low"`/`"medium"`/`"high"`/`"xhigh"`）、`worktree`（严格布尔，默认 `false`）、`timeoutMs`（`5000..1200000`，默认 `1200000`；宿主超时 `1260s`）、`waitSeconds`（整数 `0..120`）。
-- **同步/异步**：不传 `waitSeconds` 同步阻塞至终态；传 `0` 过准入后立刻返 `{ ok: true, status: "running", jobId, sessionId, title }`（`sessionId` 在 `thread.started` 前为 `null`）；传 `1..120` 最多等该秒数，未完转后台不杀进程。
+- **参数**：必填 `cwd`、`prompt`；可选 `title`、`agyConversationId`、`agyConversationTitle`、`sandbox`（`"workspace-write"` 默认 / `"read-only"` / `"danger-full-access"`）、`model`、`effort`（`"low"`/`"medium"`/`"high"`/`"xhigh"`）、`worktree`（布尔，默认 `false`）、`images`（最多 8 个本地图片绝对路径，经 `-i` 传入）、`ephemeral`（布尔，默认 `false`，不落盘不建绑定）、`timeoutMs`（`5000..1200000`）、`waitSeconds`（`0..120`）。
+- **同步/异步**：不传 `waitSeconds` 同步阻塞；`0` 过准入秒返 `{ ok: true, status: "running", jobId, sessionId, title }`；`1..120` 超时转后台不杀进程。
 - **终态返回**：`{ ok, jobId, sessionId, agyRootConversationId, agyConversationTitle, agyCallerKind, agyCallerRole, title, finalMessage, filesChanged, unattributedChanges, attribution, usage, durationMs, exitCode, activeSessionCount, activeSessions }`。
 
 ### 2. `codex_resume`（`destructiveHint: true`, `openWorldHint: true`）
-- **参数**：必填 `sessionId`、`prompt`；可选 `model`、`effort`（默认不传以保前缀一致；底层永不重传 `-C`/`-s`/`sandbox_mode`）、`timeoutMs`、`waitSeconds`（同 `codex_run`）。
-- **终态返回**：`{ ok, jobId, sessionId, finalMessage, filesChanged, unattributedChanges, attribution, usage, cumulativeUsage, durationMs, exitCode, activeSessionCount, activeSessions }`（本轮无新增用量时 `usage` 为 `null`）。
+- **参数**：必填 `sessionId`、`prompt`；可选 `model`、`effort`（默认不传保前缀缓存；续跑永不重传 `-C`/`-s`）、`images`、`fork`（布尔，默认 `false`；传 `true` 时执行 `codex exec fork` 从暖缓存分叉新子会话不改父会话，仅此时允许传 `title`/`worktree`/`ephemeral`）、`timeoutMs`、`waitSeconds`。
+- **终态返回**：同 `codex_run` 并附 `cumulativeUsage`（`fork: true` 时返回新子 `sessionId` 与 `forkedFromSessionId`）。跟进同任务工作时优先复用 `codex_list.latestResumable`。
 
-### 3. `codex_wait`（`readOnlyHint: true`, `idempotentHint: true`）
-- **参数**：必填非空 `jobIds`（字符串数组）；可选 `mode`（`"any"` 默认 / `"all"`）、`waitSeconds`（`0..120`，默认 `60`；`0` 为非阻塞批量查询）。
-- **返回**：`{ ok, jobs, timedOut }`。每个条目给出终态完整结果（含 `filesChanged`、`unattributedChanges`、`attribution`、`usage`、`durationMs`）或运行中快照（含 `status`、`title`、`elapsedMs`、`lastEvent`）；结果不消耗可重复读取；未知 `jobId` 仅影响对应条目。**等待超时或被客户端取消只结束本次等待，绝不取消后台任务。**
+### 3. `codex_review`（`readOnlyHint: true`, `destructiveHint: false`, `openWorldHint: true`）
+- **参数**：必填 `cwd`（Git 仓库目录）；可选 `target`（`"uncommitted"` 默认 / `{ base: "<branch>" }` / `{ commit: "<sha>" }`）、`focus`（对抗审查重点，设置后默认开启结构化输出）、`structured`（布尔，输出严格 Schema JSON `review: { verdict, summary, findings[], next_steps[] }`）、`ephemeral`（布尔，默认 `false`）、`title`、`agyConversationId`、`agyConversationTitle`、`model`、`effort`、`timeoutMs`、`waitSeconds`。
+- **行为**：严格只读（不占写锁，计入 3 槽准入）。无 `focus` 且 `structured: false` 时直调原生 `codex exec review --json`；带 `focus` 或 `structured: true` 时经 `codex exec -s read-only --output-schema --json` 输出结构化 `findings`。
 
-### 4. `codex_cancel`（`destructiveHint: true`, `idempotentHint: true`）
-- **参数**：必填 `jobId`。校验目标进程 PID 与启动时间防复用误杀后终止进程树（支持同进程、跨进程与 `orphaned` 任务），置为 `cancelled` 并释放执行槽与写锁。
+### 4. `codex_wait`（`readOnlyHint: true`, `idempotentHint: true`）
+- **参数**：必填非空 `jobIds`；可选 `mode`（`"any"` 默认 / `"all"`）、`waitSeconds`（`0..120`，默认 `60`；`0` 非阻塞查询）。
+- **返回**：`{ ok, jobs, timedOut }`；终态条目包含完整 `finalMessage`/`filesChanged`/`review`/`forkedFromSessionId`；读取不消耗结果，超时或取消绝不终止后台任务。
 
-### 5. `codex_list`（`readOnlyHint: true`, `idempotentHint: true`）
+### 5. `codex_cancel`（`destructiveHint: true`, `idempotentHint: true`）
+- **参数**：必填 `jobId`。三态进程身份校验（PID + 启动时间）防复用误杀，活跃 owner 单写者协同终止整树后置 `cancelled` 并释放执行槽与写锁。
+
+### 6. `codex_list`（`readOnlyHint: true`, `idempotentHint: true`）
 - **参数**：可选 `agyConversationId`、`scope`（`"all"` 默认 / `"current"`）。
-- **返回**：`{ currentConversationId, currentSessions, agyGroups, jobs, stats, stale, sqliteStatus, setupStatus }`；`jobs` 列出所有非终态任务（`jobId`、`sessionId`、`status`、`cwd`、`worktreeRoot`、`startedAt`），用于跨轮找回。
+- **返回**：`{ currentConversationId, currentSessions, latestResumable, archivedSessions, agyGroups, jobs, stats, stale, sqliteStatus, setupStatus }`。
 
-### 6. `codex_archive`（`idempotentHint: true`）
-- **参数**：必填 `sessionId`。调用原生 `codex archive`，返回 `{ ok, sessionId, stdout, stderr, activeSessionCount, activeSessions }`。
+### 7. `codex_archive`（`idempotentHint: true`）
+- **参数**：必填 `sessionId`；可选 `unarchive`（布尔，默认 `false`）。默认调原生 `codex archive` 归档隐藏；传 `unarchive: true` 调 `codex unarchive` 恢复归档会话（已删除会话拒返 `ERR_SESSION_DELETED`）。
 
-### 7. `codex_delete`（`destructiveHint: true`, `idempotentHint: true`）
-- **参数**：必填 `sessionId`。调用原生 `codex delete --force`；原生失败/超时/取消时保留本地绑定，返回 `{ ok, sessionId, status, nativeDeleted, bindingDeleted, cleanupPending, activeSessionCount, activeSessions }`。
+### 8. `codex_delete`（`destructiveHint: true`, `idempotentHint: true`）
+- **参数**：必填 `sessionId`。调原生 `codex delete --force` 永久删除；失败/超时保留本地绑定，成功后写防复活墓碑。
 
-### 8. `codex_doctor`（`readOnlyHint: true`, `idempotentHint: true`）
-- **参数**：无必填参数。严格只读体检 CLI、认证态枚举、SQLite 与目录权限，返回 `{ ok, nodeVersion, nodeSqliteAvailable, codex, sqlite, bindingsDir, setupStatus }`。
+### 9. `codex_doctor`（`readOnlyHint: true`, `idempotentHint: true`）
+- **参数**：无。只读体检 Node、`node:sqlite`、无头 `codex-cli`、认证枚举与目录权限。
 
-## 准入约束、错误码与改动归属
+## 准入约束与错误码
 
-- **跨进程准入（同步与异步共用；满额直接拒绝不排队，返回 `{ ok: false, errorCode, conflictingJobs }`）**：
-  - `ERR_SLOTS_FULL`：全局（按数据目录）非终态任务达 3 个上限（`starting`、`running`、`orphaned`、只读均计入）。
-  - `ERR_WORKTREE_BUSY`：同物理工作树已有写任务，或全局存在 `danger-full-access` 写任务（全局独占写）。`worktree: true` 不占当前工作树写锁，但占执行槽。
-  - `ERR_SESSION_BUSY`：同一 `sessionId` 已有非终态任务。
-  - `ERR_SESSION_HAS_ACTIVE_JOB`：`codex_archive` / `codex_delete` 目标会话仍有非终态任务。
-- **环境预检错误码**（返 `{ ok: false, errorCode, error, setupStatus }`，零密钥回显）：
-  - `CODEX_CLI_MISSING`：未探测到受信任无头 `codex`，先调 `codex_doctor` 核实，再引导安装 `@openai/codex` 或设 `CODEX_BIN`。
-  - `CODEX_AUTH_REQUIRED`：CLI 可用但认证未就绪，先调 `codex_doctor` 确认，再引导 `codex login` 或配置 API Key。
-- **任务状态**：`starting` → `running` → `completed` / `failed` / `cancelled` / `timed_out`；owner 失联后子进程仍活为 `orphaned`（继续占槽与写锁，需 `codex_cancel` 结束），已退出为 `lost` 并释放。
-- **改动归属**：`item.completed` 文件改动事件归入 `filesChanged`（仅对其统计增删行）；仅由快照发现、事件中未出现的改动归入 `unattributedChanges`（可能来自 shell 命令或外部修改，不自动并入 `filesTouched`）。CLI 无文件改动事件时 `attribution` 为 `"snapshot"`（否则 `"events+snapshot"`），全部变化进 `unattributedChanges`；需要单任务完全干净 diff 时传 `worktree: true`。
+- **跨进程 OS 级 SQLite 准入锁（同步/异步共用，满额直拒不排队）**：`ERR_SLOTS_FULL`（全局 3 槽优先于 `ERR_SESSION_BUSY`）、`ERR_WORKTREE_BUSY`（同物理工作树单写锁 / `danger-full-access` 全局独占写；`codex_review` 与 `read-only` 不占写锁）、`ERR_SESSION_BUSY`（同会话运行中或维护中）、`ERR_SESSION_HAS_ACTIVE_JOB`、`ERR_NOT_GIT_REPO`、`CODEX_CLI_MISSING`、`CODEX_AUTH_REQUIRED`。
+- **改动归属**：`item.completed` 文件改动事件进 `filesChanged`；仅快照发现的变化进 `unattributedChanges`（不混入 `filesTouched`）；需完全干净 diff 传 `worktree: true`。
 
 ## 异步并行调度示例
 
 ```text
-codex_run(A: 实现限流器, 当前工作区, waitSeconds: 0)                -> jobA (写任务)
-codex_run(B: 审查日志模块, sandbox: "read-only", waitSeconds: 0)    -> jobB (只读, 可与 A 并行)
-codex_run(C: 重构配置加载, worktree: true, waitSeconds: 0)          -> jobC (独立工作树写)
-主对话做只读分析, 整理验收清单
-codex_wait([jobA, jobB, jobC], mode: "any")                         -> jobB 完成, 阅读审查意见
-codex_wait([jobA, jobC], mode: "any")                               -> jobA 完成
-  审查 A 的 filesChanged 与 unattributedChanges, 运行 tests/limiter
-  codex_resume(A.sessionId, 补充边界用例, waitSeconds: 0)           -> jobA2 (C 在独立工作树, 不占当前写锁)
-codex_wait([jobA2, jobC], mode: "all")                              -> 两者完成, 审查 C 的 diff 并合入当前分支
-运行完整测试, 向用户汇报
+codex_run(A: 实现限流器, 当前工作区, waitSeconds: 0)                              -> jobA (写)
+codex_review(B: target="uncommitted", focus="检查并发锁", waitSeconds: 0)         -> jobB (只读并行)
+codex_resume(C: sessionId=..., fork=true, worktree=true, waitSeconds: 0)          -> jobC (独立工作树分叉写)
+codex_wait([jobA, jobB, jobC], mode: "any")                                       -> 逐个回收、源码验真并按裁决推进
 ```
 
 ## `/swarm` Worker CLI 通道
 
-原生 `/swarm` worker 无法直接访问插件 MCP 时，可通过 `run_command` 调用 `node ~/.gemini/config/plugins/codex-hub/scripts/codex-ctl.mjs`（支持 `run` / `resume` / `wait` / `cancel` / `list` / `jobs` 及 `--wait-seconds`、`--json`），默认读取 `ANTIGRAVITY_CONVERSATION_ID` 并与 MCP 共用同一套准入锁、作业账本与来源识别。
+原生 `/swarm` worker 无法直连插件 MCP 时，调用 `node ~/.gemini/config/plugins/codex-hub/scripts/codex-ctl.mjs`（支持 `run` / `resume` / `fork` / `review` / `wait` / `cancel` / `list` / `jobs` / `archive` / `unarchive` 及 `--image` / `--ephemeral` / `--wait-seconds` / `--json`），自动读取 `ANTIGRAVITY_CONVERSATION_ID` 并共用同一准入锁与账本。

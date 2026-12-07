@@ -16,6 +16,7 @@ import {
   getSessionDetail,
   getFilePreviewOrDiff,
   archiveCodexSession,
+  unarchiveCodexSession,
   deleteCodexSession,
   inspectCodexEnvironment,
   startCodexOAuthLogin,
@@ -587,6 +588,8 @@ export async function createDashboardServer(options = {}) {
       apiOverrides.getFilePreviewOrDiff || options.getFilePreviewOrDiff || getFilePreviewOrDiff,
     archiveCodexSession:
       apiOverrides.archiveCodexSession || options.archiveCodexSession || archiveCodexSession,
+    unarchiveCodexSession:
+      apiOverrides.unarchiveCodexSession || options.unarchiveCodexSession || unarchiveCodexSession,
     deleteCodexSession:
       apiOverrides.deleteCodexSession || options.deleteCodexSession || deleteCodexSession,
     inspectCodexEnvironment:
@@ -689,12 +692,15 @@ export async function createDashboardServer(options = {}) {
       sqliteError: null,
       setupStatus,
       currentSessions: [],
+      latestResumable: null,
+      archivedSessions: [],
       agyGroups: [],
       jobs: [],
       stats: {
         totalAlive: 0,
         runningCount: 0,
         currentCount: 0,
+        archivedCount: 0,
         agyGroupCount: 0,
         totalFilesTouched: 0,
       },
@@ -1015,6 +1021,31 @@ export async function createDashboardServer(options = {}) {
           }
           const state = await buildAuthedState(conversationId);
           sendJson(res, 200, { ok: true, action: 'archive', sessionId, result, state });
+          return;
+        }
+
+        if (action === 'unarchive') {
+          if (!canAccessSessions()) {
+            sendJson(res, 403, {
+              ok: false,
+              action: 'unarchive',
+              errorCode: 'ERR_HOST_AUTH_REQUIRED',
+              error:
+                'Standalone mode disables session mutations; launch Codex Hub via Antigravity Desktop or pass --trusted-local.',
+            });
+            return;
+          }
+          if (!sessionId) {
+            sendJson(res, 400, { ok: false, error: 'ERR_MISSING_SESSION_ID: sessionId is required' });
+            return;
+          }
+          const result = await api.unarchiveCodexSession(sessionId);
+          if (result && result.ok === false) {
+            sendJson(res, resolveErrorStatus(result, 400), { ok: false, ...result });
+            return;
+          }
+          const state = await buildAuthedState(conversationId);
+          sendJson(res, 200, { ok: true, action: 'unarchive', sessionId, result, state });
           return;
         }
 

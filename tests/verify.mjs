@@ -94,21 +94,34 @@ function upsertMockThread(home, { sessionId, cwd, sandbox, title }) {
   });
 }
 async function handleExec(args, home) {
-  const isResume = args[1] === 'resume';
+  let subMode = 'run';
   let targetCwd = process.cwd();
   let sandbox = 'workspace-write';
   let outFile = null;
+  let schemaFile = null;
   let hasWorktree = false;
+  let isEphemeral = false;
   let resumeSid = null;
-  for (let i = isResume ? 2 : 1; i < args.length; i++) {
+  let reviewFlag = null;
+  const images = [];
+  for (let i = 1; i < args.length; i++) {
     const a = args[i];
+    if (a === 'resume' && subMode === 'run') { subMode = 'resume'; continue; }
+    if (a === 'fork' && subMode === 'run') { subMode = 'fork'; continue; }
+    if (a === 'review' && subMode === 'run') { subMode = 'review'; sandbox = 'read-only'; continue; }
     if (a === '-C' && i + 1 < args.length) { targetCwd = args[++i]; continue; }
     if (a === '-s' && i + 1 < args.length) { sandbox = args[++i]; continue; }
     if (a === '-o' && i + 1 < args.length) { outFile = args[++i]; continue; }
+    if (a === '--output-schema' && i + 1 < args.length) { schemaFile = args[++i]; continue; }
+    if ((a === '-i' || a === '--image') && i + 1 < args.length) { images.push(args[++i]); continue; }
+    if (a === '--base' && i + 1 < args.length) { reviewFlag = 'base:' + args[++i]; continue; }
+    if (a === '--commit' && i + 1 < args.length) { reviewFlag = 'commit:' + args[++i]; continue; }
+    if (a === '--uncommitted') { reviewFlag = 'uncommitted'; continue; }
     if ((a === '-m' || a === '-c') && i + 1 < args.length) { i++; continue; }
     if (a === '--worktree') { hasWorktree = true; continue; }
+    if (a === '--ephemeral') { isEphemeral = true; continue; }
     if (a === '--json' || a === '--skip-git-repo-check' || a === '-') continue;
-    if (isResume && !resumeSid && !a.startsWith('-')) { resumeSid = a; }
+    if ((subMode === 'resume' || subMode === 'fork') && !resumeSid && !a.startsWith('-')) { resumeSid = a; }
   }
   const prompt = await readStdin();
   let spec = {};
@@ -116,7 +129,7 @@ async function handleExec(args, home) {
   if (m) {
     try { spec = JSON.parse(m[1]); } catch { spec = {}; }
   }
-  const sessionId = spec.sessionId || resumeSid || crypto.randomUUID();
+  const sessionId = spec.sessionId || (subMode === 'resume' ? resumeSid : null) || crypto.randomUUID();
   const effectiveCwd = spec.worktreeCwd || targetCwd;
   if (spec.preThreadDelayMs > 0) {
     await sleep(spec.preThreadDelayMs);
@@ -128,16 +141,16 @@ async function handleExec(args, home) {
     if (spec.emitCommandEvent !== false) {
       console.log(JSON.stringify({
         type: 'item.completed',
-        item: { id: 'cmd_mock_1', type: 'command_execution', command: spec.commandLabel || 'mock-exec' },
+        item: { id: 'cmd_mock_1', type: 'command_execution', command: spec.commandLabel || ('mock-' + subMode) },
       }));
     }
   }
-  if (!spec.skipDb) {
-    await upsertMockThread(home, { sessionId, cwd: effectiveCwd, sandbox, title: spec.title });
+  if (!spec.skipDb && !isEphemeral) {
+    await upsertMockThread(home, { sessionId, cwd: effectiveCwd, sandbox, title: spec.title || ('mock-' + subMode) });
   }
   if (spec.readyFile) {
     fs.mkdirSync(path.dirname(spec.readyFile), { recursive: true });
-    fs.writeFileSync(spec.readyFile, JSON.stringify({ pid: process.pid, sessionId, cwd: effectiveCwd }), 'utf8');
+    fs.writeFileSync(spec.readyFile, JSON.stringify({ pid: process.pid, sessionId, cwd: effectiveCwd, subMode, images, reviewFlag, isEphemeral, schemaExists: schemaFile ? fs.existsSync(schemaFile) : false }), 'utf8');
   }
   if (spec.waitForFile) {
     const deadline = Date.now() + (Number(spec.maxWaitMs) || 30000);
@@ -178,7 +191,46 @@ async function handleExec(args, home) {
       item: { id: 'fc_mock_1', type: 'file_change', changes: eventChanges },
     }));
   }
-  const finalMessage = typeof spec.finalMessage === 'string' ? spec.finalMessage : ('MOCK_DONE:' + sessionId);
+  let defaultFinalMsg = 'MOCK_DONE:' + sessionId;
+  if (subMode === 'review') {
+    defaultFinalMsg = 'MOCK_NATIVE_REVIEW:' + (reviewFlag || 'uncommitted') + (isEphemeral ? ':ephemeral' : '');
+  } else if (schemaFile) {
+    const schemaPresent = fs.existsSync(schemaFile);
+    defaultFinalMsg = JSON.stringify({
+      verdict: 'needs-attention',
+      summary: 'Mock structured review completed (schemaPresent=' + schemaPresent + ').',
+      findings: [
+        {
+          severity: 'low',
+          title: 'Minor naming nit',
+          body: 'Consider clarifying helper name.',
+          file: 'src/app.js',
+          line_start: 10,
+          line_end: 12,
+          confidence: 0.7,
+          recommendation: 'Rename helper for readability.',
+        },
+        {
+          severity: 'critical',
+          title: 'Missing lock guard',
+          body: 'Concurrent write path lacks lock.',
+          file: 'src/lock.js',
+          line_start: 42,
+          line_end: 58,
+          confidence: 0.95,
+          recommendation: 'Wrap mutation inside admission lock.',
+        },
+      ],
+      next_steps: ['Fix critical lock issue first'],
+    });
+  } else if (subMode === 'fork') {
+    defaultFinalMsg = 'MOCK_FORK:' + sessionId + ':FROM:' + (resumeSid || 'none') + (images.length ? ':IMG:' + images.length : '');
+  } else if (images.length > 0) {
+    defaultFinalMsg = 'MOCK_DONE:' + sessionId + ':IMG:' + images.length + (isEphemeral ? ':EPHEMERAL' : '');
+  } else if (isEphemeral) {
+    defaultFinalMsg = 'MOCK_DONE:' + sessionId + ':EPHEMERAL';
+  }
+  const finalMessage = typeof spec.finalMessage === 'string' ? spec.finalMessage : defaultFinalMsg;
   if (outFile) {
     fs.writeFileSync(outFile, finalMessage, 'utf8');
   }
@@ -246,6 +298,17 @@ if (args[0] === 'archive') {
     db.close();
   }
   console.log('Archived session ' + sid + '.');
+  process.exit(0);
+}
+if (args[0] === 'unarchive') {
+  const sid = args[1] || '';
+  if (home && fs.existsSync(path.join(home, 'state_5.sqlite'))) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+    db.prepare('UPDATE threads SET archived = 0 WHERE id = ?').run(sid);
+    db.close();
+  }
+  console.log('Unarchived session ' + sid + '.');
   process.exit(0);
 }
 if (args[0] === 'delete') {
@@ -793,6 +856,7 @@ async function main() {
       for (const reqToken of [
         'codex_run',
         'codex_resume',
+        'codex_review',
         'codex_wait',
         'codex_cancel',
         'codex_list',
@@ -836,7 +900,7 @@ async function main() {
         !/[A-Z]:\\Users\\[^\\\s`"']+|\/Users\/[^/\s`"']+\/|\b[A-Z]:\\Project\\/i.test(readme),
         'README.md must not contain hardcoded personal user or drive paths',
       );
-      return `name=${pluginJson.name}, v${pluginJson.version}, LICENSE+gitignore, pure SKILL.md (${skillLines.length} lines, 8 tools, 0 UI prose) & clean README verified`;
+      return `name=${pluginJson.name}, v${pluginJson.version}, LICENSE+gitignore, pure SKILL.md (${skillLines.length} lines, 9 tools, 0 UI prose) & clean README verified`;
     });
 
     await runCheck('1.Static', 'mcp_config.json strict JSON & timeoutSeconds > 1200 (P1-11)', () => {
@@ -2069,11 +2133,11 @@ async function main() {
     mcp = new McpStdioClient(path.join(REPO_ROOT, 'scripts', 'mcp-server.mjs'));
     mcp.start();
 
-    await runCheck('7.MCP-E2E', 'stdio initialize -> notifications/initialized -> tools/list (8 tools, annotations, zero stdout pollution)', async () => {
+    await runCheck('7.MCP-E2E', 'stdio initialize -> notifications/initialized -> tools/list (9 tools, annotations, zero stdout pollution)', async () => {
       const initRes = await mcp.request('initialize', {
         protocolVersion: '2025-03-26',
         capabilities: {},
-        clientInfo: { name: 'codex-hub-verifier', version: '0.1.0' },
+        clientInfo: { name: 'codex-hub-verifier', version: '0.2.0' },
       });
       assert.equal(initRes?.serverInfo?.name, 'codex-hub');
       assert.ok(initRes?.capabilities?.tools);
@@ -2090,11 +2154,12 @@ async function main() {
         'codex_doctor',
         'codex_list',
         'codex_resume',
+        'codex_review',
         'codex_run',
         'codex_wait',
       ]);
 
-      // Verify MCP Tool Annotations on all 8 tools
+      // Verify MCP Tool Annotations on all 9 tools
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (const toolName of names) {
         const ann = byName.get(toolName)?.annotations;
@@ -2107,6 +2172,9 @@ async function main() {
       assert.equal(byName.get('codex_list').annotations.destructiveHint, false);
       assert.equal(byName.get('codex_doctor').annotations.readOnlyHint, true);
       assert.equal(byName.get('codex_doctor').annotations.destructiveHint, false);
+      assert.equal(byName.get('codex_review').annotations.readOnlyHint, true);
+      assert.equal(byName.get('codex_review').annotations.destructiveHint, false);
+      assert.equal(byName.get('codex_review').annotations.openWorldHint, true);
       assert.equal(byName.get('codex_wait').annotations.readOnlyHint, true);
       assert.equal(byName.get('codex_wait').annotations.destructiveHint, false);
       assert.equal(byName.get('codex_wait').annotations.idempotentHint, true);
@@ -2122,9 +2190,15 @@ async function main() {
       assert.equal(byName.get('codex_resume').annotations.openWorldHint, true);
       assert.equal(byName.get('codex_archive').annotations.idempotentHint, true);
 
-      // Verify camelCase schema additions
+      // Verify camelCase schema additions (v0.2)
       assert.equal(byName.get('codex_run').inputSchema?.properties?.waitSeconds?.type, 'integer');
+      assert.equal(byName.get('codex_run').inputSchema?.properties?.images?.type, 'array');
+      assert.equal(byName.get('codex_run').inputSchema?.properties?.ephemeral?.type, 'boolean');
       assert.equal(byName.get('codex_resume').inputSchema?.properties?.waitSeconds?.type, 'integer');
+      assert.equal(byName.get('codex_resume').inputSchema?.properties?.fork?.type, 'boolean');
+      assert.equal(byName.get('codex_resume').inputSchema?.properties?.images?.type, 'array');
+      assert.equal(byName.get('codex_archive').inputSchema?.properties?.unarchive?.type, 'boolean');
+      assert.deepEqual(byName.get('codex_review').inputSchema?.required, ['cwd']);
       assert.deepEqual(byName.get('codex_wait').inputSchema?.required, ['jobIds']);
       assert.deepEqual(byName.get('codex_cancel').inputSchema?.required, ['jobId']);
 
@@ -2132,7 +2206,7 @@ async function main() {
       assert.equal(docCall.data?.ok, true);
       assert.equal(docCall.data?.setupStatus?.ready, true);
       assert.equal(mcp.stdoutPollution.length, 0);
-      return `8 tools + annotations verified (wait readOnly+idempotent, cancel destructive+idempotent, run/resume waitSeconds), 0 stdout pollution`;
+      return `9 tools + annotations verified (review readOnly, fork/images/ephemeral/unarchive schemas), 0 stdout pollution`;
     });
 
     if (ENABLE_LIVE) {
@@ -5055,6 +5129,225 @@ async function main() {
             }
           }
           return `all 14 adversarial hardening paths verified (3-state identity, Win+POSIX kill verify, remote cancel pending, strict ledger, SQLite mutex, maint guard, Git probe, non-blocking snap, mem GC & attribution)`;
+        },
+      );
+
+      await runCheck(
+        '14.V02Features',
+        'v0.2: codex_review (native + structured schema + parallel RO), fork, images, ephemeral, unarchive, latestResumable & Dashboard UI',
+        async () => {
+          const v02Tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-hub-v02-'));
+          tempDirsToClean.push(v02Tmp);
+          const v02Repo = path.join(v02Tmp, 'git-repo');
+          const nonGitDir = path.join(v02Tmp, 'non-git');
+          fs.mkdirSync(v02Repo, { recursive: true });
+          fs.mkdirSync(nonGitDir, { recursive: true });
+          fs.writeFileSync(path.join(v02Repo, 'app.js'), 'export const x = 1;\n', 'utf8');
+          execFileSync('git', ['init', '-q'], { cwd: v02Repo });
+          execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: v02Repo });
+          execFileSync('git', ['config', 'user.name', 'Test'], { cwd: v02Repo });
+          execFileSync('git', ['add', '.'], { cwd: v02Repo });
+          execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: v02Repo });
+
+          const imgPath = path.join(v02Tmp, 'mockup.png');
+          const badTxtPath = path.join(v02Tmp, 'not-image.txt');
+          fs.writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+          fs.writeFileSync(badTxtPath, 'hello', 'utf8');
+
+          // 1. Parameter validation guards
+          assert.throws(() => lib.validateRunParams({ cwd: v02Repo, prompt: 'hi', images: [badTxtPath] }), /Unsupported image extension/);
+          assert.throws(() => lib.validateRunParams({ cwd: v02Repo, prompt: 'hi', images: ['relative.png'] }), /must be absolute/);
+          assert.throws(() => lib.validateResumeParams({ sessionId: '019c8e10-0000-7000-8000-000000000001', prompt: 'hi', title: 'bad' }), /only supported when fork: true/);
+          assert.throws(() => lib.validateReviewParams({ cwd: v02Repo, target: { base: '--evil' } }), /Invalid Git reference/);
+          assert.throws(() => lib.validateReviewParams({ cwd: v02Repo, target: { base: 'main', commit: 'abc' } }), /exactly one/);
+          assert.throws(() => lib.validateArchiveParams({ sessionId: '019c8e10-0000-7000-8000-000000000001', extra: 1 }), /Unknown parameter/);
+
+          const v02ConvId = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+
+          // 2. Non-Git repo rejected cleanly by codex_review
+          const nonGitReview = await lib.dispatchCodexReview({ cwd: nonGitDir, target: 'uncommitted' });
+          assert.equal(nonGitReview.ok, false);
+          assert.equal(nonGitReview.errorCode, 'ERR_NOT_GIT_REPO');
+
+          // 3. Standard native review (ephemeral: true leaves no binding)
+          const revEph = await lib.dispatchCodexReview({
+            cwd: v02Repo,
+            target: { base: 'main' },
+            ephemeral: true,
+            agyConversationId: v02ConvId,
+          });
+          assert.equal(revEph.ok, true);
+          assert.equal(revEph.mode, 'review');
+          assert.equal(revEph.ephemeral, true);
+          assert.ok(revEph.finalMessage.includes('MOCK_NATIVE_REVIEW:base:main:ephemeral'));
+          if (revEph.sessionId) {
+            assert.equal(lib.loadBinding(revEph.sessionId), null, 'ephemeral review must not persist binding');
+          }
+
+          // 4. Structured adversarial review (focus -> --output-schema, sorted findings, persisted in detail)
+          const revStruct = await lib.dispatchCodexReview({
+            cwd: v02Repo,
+            target: 'uncommitted',
+            focus: 'check locking and concurrency',
+            agyConversationId: v02ConvId,
+          });
+          assert.equal(revStruct.ok, true);
+          assert.equal(revStruct.structured, true);
+          assert.equal(revStruct.review?.verdict, 'needs-attention');
+          assert.equal(revStruct.review?.findings?.length, 2);
+          // Sorted critical before low
+          assert.equal(revStruct.review.findings[0].severity, 'critical');
+          assert.equal(revStruct.review.findings[1].severity, 'low');
+          const revDetail = lib.getSessionDetail(revStruct.sessionId);
+          assert.equal(revDetail?.turns?.[0]?.mode, 'review');
+          assert.equal(revDetail?.turns?.[0]?.review?.verdict, 'needs-attention');
+          assert.equal(revDetail?.turns?.[0]?.review?.findings?.[0]?.severity, 'critical');
+
+          // 5. Run with images + ephemeral=false, then fork into new child session + verify latestResumable
+          const parentRun = await lib.dispatchCodexRun({
+            cwd: v02Repo,
+            prompt: 'Inspect screenshot',
+            title: 'V02 Parent Session',
+            images: [imgPath],
+            agyConversationId: v02ConvId,
+          });
+          assert.equal(parentRun.ok, true);
+          assert.ok(parentRun.finalMessage.includes(':IMG:1'), 'run must forward -i image path');
+          const parentDetail = lib.getSessionDetail(parentRun.sessionId);
+          assert.equal(parentDetail?.turns?.[0]?.imagesCount, 1);
+
+          const stateBeforeArch = lib.getActiveDashboardState(v02ConvId);
+          assert.equal(stateBeforeArch.latestResumable?.sessionId, parentRun.sessionId);
+
+          const forkRes = await lib.dispatchCodexResume({
+            sessionId: parentRun.sessionId,
+            prompt: 'Explore option B',
+            fork: true,
+            title: 'V02 Forked Branch',
+            images: [imgPath],
+          });
+          assert.equal(forkRes.ok, true);
+          assert.equal(forkRes.mode, 'fork');
+          assert.equal(forkRes.forkedFromSessionId, parentRun.sessionId);
+          assert.ok(forkRes.sessionId && forkRes.sessionId !== parentRun.sessionId);
+          assert.ok(forkRes.finalMessage.includes('MOCK_FORK:' + forkRes.sessionId + ':FROM:' + parentRun.sessionId + ':IMG:1'));
+          const forkDetail = lib.getSessionDetail(forkRes.sessionId);
+          assert.equal(forkDetail?.forkedFromSessionId, parentRun.sessionId);
+          assert.equal(forkDetail?.turns?.[0]?.mode, 'fork');
+          // Parent binding remains untouched (still 1 turn)
+          assert.equal(lib.getSessionDetail(parentRun.sessionId)?.turns?.length, 1);
+
+          // 6. Archive -> shows up in archivedSessions -> unarchive restores it -> delete blocks unarchive
+          const archRes = await lib.archiveCodexSession(forkRes.sessionId);
+          assert.equal(archRes.ok, true);
+          const stateWhileArchived = lib.getActiveDashboardState(v02ConvId);
+          assert.ok(!stateWhileArchived.currentSessions.some((s) => s.sessionId === forkRes.sessionId));
+          assert.ok(stateWhileArchived.archivedSessions.some((s) => s.sessionId === forkRes.sessionId));
+
+          const unarchRes = await lib.unarchiveCodexSession(forkRes.sessionId);
+          assert.equal(unarchRes.ok, true);
+          assert.equal(unarchRes.unarchived, true);
+          const stateAfterUnarch = lib.getActiveDashboardState(v02ConvId);
+          assert.ok(stateAfterUnarch.currentSessions.some((s) => s.sessionId === forkRes.sessionId));
+
+          // 7. Read-only codex_review runs in parallel with active write job on same worktree (no ERR_WORKTREE_BUSY)
+          const holdFile = path.join(v02Tmp, 'release-writer.flag');
+          const readyFile = path.join(v02Tmp, 'writer-ready.json');
+          const writerJob = await lib.dispatchCodexRun({
+            cwd: v02Repo,
+            prompt: `MOCK_SPEC:${JSON.stringify({ readyFile, waitForFile: holdFile, maxWaitMs: 10000 })}`,
+            sandbox: 'workspace-write',
+            waitSeconds: 0,
+            agyConversationId: v02ConvId,
+          });
+          assert.equal(writerJob.ok, true);
+          const deadline = Date.now() + 5000;
+          while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          const parallelReview = await lib.dispatchCodexReview({
+            cwd: v02Repo,
+            target: 'uncommitted',
+            ephemeral: true,
+          });
+          assert.equal(parallelReview.ok, true, 'read-only codex_review must run in parallel with active write job');
+          fs.writeFileSync(holdFile, 'go', 'utf8');
+          const waitedWriter = await lib.waitCodexJobs({ jobIds: [writerJob.jobId], mode: 'all', waitSeconds: 15 });
+          assert.equal(waitedWriter.jobs[0]?.status, 'completed');
+
+          // 8. Dashboard standalone lockdown for unarchive & archivedSessions/latestResumable + host-authed unarchive 200
+          const v02StandaloneSrv = await dashMod.createDashboardServer({ port: 0, hostEnvToken: '' });
+          const v02HostSrv = await dashMod.createDashboardServer({ port: 0, hostEnvToken: 'v02-host-tok' });
+          try {
+            const stResp = await fetch(`${v02StandaloneSrv.origin}/api/state?conversationId=${encodeURIComponent(v02ConvId)}`, {
+              headers: { 'X-Sidecar-Token': v02StandaloneSrv.token },
+            });
+            const stJson = await stResp.json();
+            assert.equal(stJson.latestResumable, null);
+            assert.deepEqual(stJson.archivedSessions, []);
+
+            const unarchDeny = await fetch(`${v02StandaloneSrv.origin}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': v02StandaloneSrv.token },
+              body: JSON.stringify({ action: 'unarchive', sessionId: forkRes.sessionId }),
+            });
+            assert.equal(unarchDeny.status, 403);
+
+            await lib.archiveCodexSession(forkRes.sessionId);
+            const unarchAllow = await fetch(`${v02HostSrv.origin}/api/action`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': 'v02-host-tok' },
+              body: JSON.stringify({ action: 'unarchive', sessionId: forkRes.sessionId, conversationId: v02ConvId }),
+            });
+            assert.equal(unarchAllow.status, 200);
+            const unarchAllowJson = await unarchAllow.json();
+            assert.equal(unarchAllowJson.ok, true);
+            assert.equal(unarchAllowJson.action, 'unarchive');
+          } finally {
+            await v02StandaloneSrv.close();
+            await v02HostSrv.close();
+          }
+
+          // 8b. Also verify codex_review and codex_archive(unarchive) through live MCP stdio round-trip!
+          const mcpRevRes = await mcp.callTool('codex_review', {
+            cwd: v02Repo,
+            target: { commit: 'HEAD' },
+            ephemeral: true,
+          });
+          assert.equal(mcpRevRes.raw.isError, undefined);
+          assert.equal(mcpRevRes.data?.ok, true);
+          assert.ok(mcpRevRes.data?.finalMessage?.includes('MOCK_NATIVE_REVIEW:commit:HEAD:ephemeral'));
+
+          // 9. Deleted session rejects unarchive with ERR_SESSION_DELETED
+          const delFork = await lib.deleteCodexSession(forkRes.sessionId);
+          assert.equal(delFork.ok, true);
+          tempTombstonesToClean.push(forkRes.sessionId);
+          const unarchDeleted = await lib.unarchiveCodexSession(forkRes.sessionId);
+          assert.equal(unarchDeleted.ok, false);
+          assert.equal(unarchDeleted.errorCode, 'ERR_SESSION_DELETED');
+
+          // 10. CLI codex-ctl review --ephemeral --json & Dashboard UI contracts
+          const ctlRev = execFileSync(
+            process.execPath,
+            [path.join(REPO_ROOT, 'scripts', 'codex-ctl.mjs'), 'review', '--cwd', v02Repo, '--commit', 'HEAD', '--ephemeral', '--json'],
+            { encoding: 'utf8', env: process.env },
+          );
+          const ctlRevJson = JSON.parse(ctlRev);
+          assert.equal(ctlRevJson.ok, true);
+          assert.ok(ctlRevJson.finalMessage.includes('MOCK_NATIVE_REVIEW:commit:HEAD:ephemeral'));
+
+          const dashHtmlV02 = fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'dashboard', 'index.html'), 'utf8');
+          for (const tok of ['renderReviewFindingsHtml', 'archived-sessions-drawer', 'data-action="unarchive"', 'forkedFromSessionId']) {
+            assert.ok(dashHtmlV02.includes(tok), `Dashboard index.html missing v0.2 token: ${tok}`);
+          }
+
+          // Cleanup temp sessions created in this isolated check
+          for (const sid of [revStruct.sessionId, parentRun.sessionId, waitedWriter.jobs[0]?.sessionId].filter(Boolean)) {
+            await lib.deleteCodexSession(sid);
+            tempTombstonesToClean.push(sid);
+          }
+
+          return 'codex_review (native + structured schema + parallel RO), fork, images, ephemeral, unarchive, latestResumable, standalone 403 & CLI verified';
         },
       );
     } finally {

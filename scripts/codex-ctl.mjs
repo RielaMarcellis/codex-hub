@@ -4,16 +4,20 @@ import {
   archiveCodexSession,
   cancelCodexJob,
   deleteCodexSession,
+  dispatchCodexFork,
   dispatchCodexResume,
+  dispatchCodexReview,
   dispatchCodexRun,
   getActiveDashboardState,
   getSessionDetail,
   listActiveJobs,
   listDashboardJobs,
   runCodexDoctor,
+  unarchiveCodexSession,
   validateCancelParams,
   validateListParams,
   validateResumeParams,
+  validateReviewParams,
   validateRunParams,
   validateSessionIdOnlyParams,
   validateWaitParams,
@@ -30,9 +34,12 @@ Usage:
   node scripts/codex-ctl.mjs wait <jobId...> [--mode any|all] [--wait-seconds <0..120>] [--json]
   node scripts/codex-ctl.mjs cancel <jobId> [--json]
   node scripts/codex-ctl.mjs show <sessionId> [--json]
-  node scripts/codex-ctl.mjs run --cwd <dir> [--title <t>] [--sandbox read-only|workspace-write|danger-full-access] [--model <m>] [--effort low|medium|high|xhigh] [--worktree] [--agy-conv <id>] [--agy-title <t>] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
-  node scripts/codex-ctl.mjs resume <sessionId> [--model <m>] [--effort low|medium|high|xhigh] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
+  node scripts/codex-ctl.mjs run --cwd <dir> [--title <t>] [--sandbox read-only|workspace-write|danger-full-access] [--model <m>] [--effort low|medium|high|xhigh] [--worktree] [--ephemeral] [--image <file>...] [--agy-conv <id>] [--agy-title <t>] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
+  node scripts/codex-ctl.mjs resume <sessionId> [--model <m>] [--effort low|medium|high|xhigh] [--image <file>...] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
+  node scripts/codex-ctl.mjs fork <sessionId> [--title <t>] [--worktree] [--ephemeral] [--model <m>] [--effort low|medium|high|xhigh] [--image <file>...] [--timeout <ms>] [--wait-seconds <0..120>] [--json] [--prompt-stdin | <prompt>]
+  node scripts/codex-ctl.mjs review --cwd <dir> [--uncommitted | --base <branch> | --commit <sha>] [--focus <text>] [--structured] [--ephemeral] [--title <t>] [--model <m>] [--effort low|medium|high|xhigh] [--agy-conv <id>] [--agy-title <t>] [--timeout <ms>] [--wait-seconds <0..120>] [--json]
   node scripts/codex-ctl.mjs archive <sessionId> [--json]
+  node scripts/codex-ctl.mjs unarchive <sessionId> [--json]
   node scripts/codex-ctl.mjs delete <sessionId> [--json]
 `);
 }
@@ -41,29 +48,35 @@ const COMMAND_FLAG_SPECS = {
   doctor: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set([]),
+    multi: new Set([]),
   },
   list: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set(['agy-conv', 'agyConv', 'scope']),
+    multi: new Set([]),
   },
   jobs: {
     bool: new Set(['all', 'json', 'help', 'h']),
     value: new Set(['agy-conv', 'agyConv']),
+    multi: new Set([]),
   },
   wait: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set(['mode', 'wait-seconds', 'waitSeconds']),
+    multi: new Set([]),
   },
   cancel: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set([]),
+    multi: new Set([]),
   },
   show: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set([]),
+    multi: new Set([]),
   },
   run: {
-    bool: new Set(['json', 'prompt-stdin', 'worktree', 'help', 'h']),
+    bool: new Set(['json', 'prompt-stdin', 'worktree', 'ephemeral', 'help', 'h']),
     value: new Set([
       'cwd',
       'title',
@@ -79,18 +92,52 @@ const COMMAND_FLAG_SPECS = {
       'waitSeconds',
       'prompt',
     ]),
+    multi: new Set(['image']),
   },
   resume: {
     bool: new Set(['json', 'prompt-stdin', 'help', 'h']),
     value: new Set(['model', 'effort', 'timeout', 'wait-seconds', 'waitSeconds', 'prompt']),
+    multi: new Set(['image']),
+  },
+  fork: {
+    bool: new Set(['json', 'prompt-stdin', 'worktree', 'ephemeral', 'help', 'h']),
+    value: new Set(['title', 'model', 'effort', 'timeout', 'wait-seconds', 'waitSeconds', 'prompt']),
+    multi: new Set(['image']),
+  },
+  review: {
+    bool: new Set(['json', 'uncommitted', 'structured', 'ephemeral', 'help', 'h']),
+    value: new Set([
+      'cwd',
+      'base',
+      'commit',
+      'focus',
+      'title',
+      'model',
+      'effort',
+      'agy-conv',
+      'agyConv',
+      'agy-title',
+      'agyTitle',
+      'timeout',
+      'wait-seconds',
+      'waitSeconds',
+    ]),
+    multi: new Set([]),
   },
   archive: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set([]),
+    multi: new Set([]),
+  },
+  unarchive: {
+    bool: new Set(['json', 'help', 'h']),
+    value: new Set([]),
+    multi: new Set([]),
   },
   delete: {
     bool: new Set(['json', 'help', 'h']),
     value: new Set([]),
+    multi: new Set([]),
   },
 };
 
@@ -129,6 +176,26 @@ function parseStrictFlags(cmd, argv) {
         } else {
           flags[key] = true;
         }
+        continue;
+      }
+
+      if (spec.multi && spec.multi.has(key)) {
+        let val;
+        if (hasInlineVal) {
+          if (inlineVal === '') {
+            throw new Error(`Flag --${key} requires a non-empty value`);
+          }
+          val = inlineVal;
+        } else {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith('-')) {
+            throw new Error(`Flag --${key} requires a value`);
+          }
+          val = next;
+          i++;
+        }
+        if (!Array.isArray(flags[key])) flags[key] = [];
+        flags[key].push(val);
         continue;
       }
 
@@ -412,6 +479,8 @@ async function main() {
               stale: state.stale,
               sqliteStatus: state.sqliteStatus,
               currentSessions: state.currentSessions,
+              latestResumable: state.latestResumable || null,
+              archivedSessions: state.archivedSessions || [],
               jobs,
               stats: state.stats,
               codexStatus: state.codexStatus,
@@ -504,6 +573,8 @@ async function main() {
         ...(flags.model !== undefined ? { model: flags.model } : {}),
         ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
         ...(flags.worktree !== undefined ? { worktree: flags.worktree } : {}),
+        ...(flags.ephemeral !== undefined ? { ephemeral: flags.ephemeral } : {}),
+        ...(Array.isArray(flags.image) && flags.image.length > 0 ? { images: flags.image } : {}),
         ...(effectiveAgyConv ? { agyConversationId: effectiveAgyConv } : {}),
         ...(flags['agy-title'] || flags.agyTitle
           ? { agyConversationTitle: flags['agy-title'] || flags.agyTitle }
@@ -547,6 +618,7 @@ async function main() {
         prompt,
         ...(flags.model !== undefined ? { model: flags.model } : {}),
         ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
+        ...(Array.isArray(flags.image) && flags.image.length > 0 ? { images: flags.image } : {}),
         ...(flags.timeout !== undefined ? { timeoutMs: parseStrictTimeout(flags.timeout) } : {}),
         ...(rawWaitSeconds !== undefined
           ? { waitSeconds: parseStrictWaitSeconds(rawWaitSeconds) }
@@ -574,6 +646,104 @@ async function main() {
       process.exit(res.ok ? 0 : 1);
       break;
     }
+    case 'fork': {
+      const sessionId = positional[0];
+      if (!sessionId) {
+        throw new Error('fork requires <sessionId>');
+      }
+      const prompt = await resolvePrompt(flags, positional.slice(1));
+      const rawWaitSeconds = flags['wait-seconds'] ?? flags.waitSeconds;
+      const rawFork = {
+        sessionId,
+        prompt,
+        fork: true,
+        ...(flags.title !== undefined ? { title: flags.title } : {}),
+        ...(flags.worktree !== undefined ? { worktree: flags.worktree } : {}),
+        ...(flags.ephemeral !== undefined ? { ephemeral: flags.ephemeral } : {}),
+        ...(flags.model !== undefined ? { model: flags.model } : {}),
+        ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
+        ...(Array.isArray(flags.image) && flags.image.length > 0 ? { images: flags.image } : {}),
+        ...(flags.timeout !== undefined ? { timeoutMs: parseStrictTimeout(flags.timeout) } : {}),
+        ...(rawWaitSeconds !== undefined
+          ? { waitSeconds: parseStrictWaitSeconds(rawWaitSeconds) }
+          : {}),
+      };
+      const validated = validateResumeParams(rawFork);
+      const res = await dispatchCodexFork(validated);
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.ok && (res.status === 'starting' || res.status === 'running')) {
+        console.log(
+          `[${res.status.toUpperCase()}] jobId=${res.jobId} forkedFrom=${sessionId} sessionId=${res.sessionId || 'pending'}`,
+        );
+      } else {
+        console.log(
+          `[${res.ok ? 'OK' : 'FAILED'}] sessionId=${res.sessionId || 'none'} forkedFrom=${sessionId} jobId=${res.jobId || '-'} (${res.durationMs ?? 0}ms)`,
+        );
+        if (res.finalMessage) console.log(res.finalMessage);
+        if (res.error) console.error(`Error: ${res.error}`);
+      }
+      process.exit(res.ok ? 0 : 1);
+      break;
+    }
+    case 'review': {
+      if (positional.length > 0) {
+        throw new Error(`Unexpected positional arguments for review: ${positional.join(' ')}`);
+      }
+      const targetFlagsSet = [
+        flags.uncommitted ? 'uncommitted' : null,
+        flags.base !== undefined ? 'base' : null,
+        flags.commit !== undefined ? 'commit' : null,
+      ].filter(Boolean);
+      if (targetFlagsSet.length > 1) {
+        throw new Error('Specify at most one of --uncommitted, --base <branch>, or --commit <sha>');
+      }
+      const target =
+        flags.base !== undefined
+          ? { base: flags.base }
+          : flags.commit !== undefined
+            ? { commit: flags.commit }
+            : 'uncommitted';
+      const rawWaitSeconds = flags['wait-seconds'] ?? flags.waitSeconds;
+      const effectiveAgyConv = resolveEffectiveAgyConvFlag(flags);
+      const rawReview = {
+        cwd: flags.cwd,
+        target,
+        ...(flags.focus !== undefined ? { focus: flags.focus } : {}),
+        ...(flags.structured !== undefined ? { structured: flags.structured } : {}),
+        ...(flags.ephemeral !== undefined ? { ephemeral: flags.ephemeral } : {}),
+        ...(flags.title !== undefined ? { title: flags.title } : {}),
+        ...(flags.model !== undefined ? { model: flags.model } : {}),
+        ...(flags.effort !== undefined ? { effort: flags.effort } : {}),
+        ...(effectiveAgyConv ? { agyConversationId: effectiveAgyConv } : {}),
+        ...(flags['agy-title'] || flags.agyTitle
+          ? { agyConversationTitle: flags['agy-title'] || flags.agyTitle }
+          : {}),
+        ...(flags.timeout !== undefined ? { timeoutMs: parseStrictTimeout(flags.timeout) } : {}),
+        ...(rawWaitSeconds !== undefined
+          ? { waitSeconds: parseStrictWaitSeconds(rawWaitSeconds) }
+          : {}),
+      };
+      const validated = validateReviewParams(rawReview);
+      const res = await dispatchCodexReview(validated);
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.ok && (res.status === 'starting' || res.status === 'running')) {
+        console.log(
+          `[${res.status.toUpperCase()}] jobId=${res.jobId} mode=review title=${res.title || '-'}`,
+        );
+      } else {
+        const verdictTag = res.review?.verdict ? ` verdict=${res.review.verdict} findings=${res.review.findings?.length || 0}` : '';
+        console.log(
+          `[${res.ok ? 'OK' : 'FAILED'}] review sessionId=${res.sessionId || 'ephemeral'} jobId=${res.jobId || '-'}${verdictTag} (${res.durationMs ?? 0}ms)`,
+        );
+        if (res.review?.summary) console.log(res.review.summary);
+        else if (res.finalMessage) console.log(res.finalMessage);
+        if (res.error) console.error(`Error: ${res.error}`);
+      }
+      process.exit(res.ok ? 0 : 1);
+      break;
+    }
     case 'archive': {
       if (positional.length !== 1) {
         throw new Error('archive requires exactly one <sessionId>');
@@ -585,6 +755,22 @@ async function main() {
       } else {
         console.log(
           `[${res.ok ? 'ARCHIVED' : 'FAILED'}] ${res.sessionId}${res.stderr ? ` — ${res.stderr}` : ''}`,
+        );
+      }
+      process.exit(res.ok ? 0 : 1);
+      break;
+    }
+    case 'unarchive': {
+      if (positional.length !== 1) {
+        throw new Error('unarchive requires exactly one <sessionId>');
+      }
+      const { sessionId } = validateSessionIdOnlyParams({ sessionId: positional[0] }, 'unarchive');
+      const res = await unarchiveCodexSession(sessionId);
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `[${res.ok ? 'UNARCHIVED' : 'FAILED'}] ${res.sessionId}${res.stderr || res.error ? ` — ${res.stderr || res.error}` : ''}`,
         );
       }
       process.exit(res.ok ? 0 : 1);

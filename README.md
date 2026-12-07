@@ -4,7 +4,7 @@
   <strong>给 Google Antigravity 配一个轻量、省额度、能随时“接着上次聊”的 OpenAI Codex 专属外脑。</strong>
 </p>
 
-> **当前版本：Windows 公开预览版 (`v0.1.0`)**
+> **当前版本：Windows 公开预览版 (`v0.2.0`)**
 > 已在 **Windows 11 + Node.js `v24` + `codex-cli 0.173+`** 实测通过；macOS / Linux 已预留兼容路径但**尚未实机验证**。零第三方 npm 依赖，不修改 Antigravity 客户端 `app.asar`，不惧宿主高频更新。
 
 ---
@@ -13,7 +13,8 @@
 
 平时写大需求、做多模块并行改造或深度排错时，可以让 **Antigravity 当主控大脑（规划、审方案、跑验收）**，把具体编码、补单测和只读对抗式审查交给 **Codex CLI** 协同完成：
 
-- **同一件事接着聊，不失忆还省额度**：Antigravity 验收发现 Codex 漏了边界情况？不用重开窗口重复喂背景，直接 `codex_resume` 在原会话续跑返工。默认禁止覆盖前缀与 `model/effort`，配合彩色 Prompt Cache 命中率条与冷启动提示，多轮续跑缓存命中一目了然。
+- **同一件事接着聊，还能原地分叉与看图排错**：Antigravity 验收发现 Codex 漏了边界情况？直接 `codex_resume` 续跑返工（`codex_list` 自动返回 `latestResumable` 提示），默认禁止覆盖前缀与 `model/effort`。需要对比 A/B 实现方案时，传 `fork: true`（`codex exec fork`）从暖缓存原地分叉新子会话不污染父会话；同时支持 `images`（`-i` 传截图/设计稿）、`ephemeral`（一次性轻查不落盘）以及 Dashboard/CLI 一键**恢复已归档会话（`unarchive`）**。
+- **原生内置代码审查（`codex_review`）+ 结构化 findings**：专门抽象出第 9 个只读工具 `codex_review`（不占工作树写锁，可与写任务并行）。无 `focus` 时直连 Codex 原生无头审查器 `codex exec review --uncommitted / --base / --commit --json`；指定 `focus` 或 `structured: true` 时经 `--output-schema` 输出严格结构化 `verdict + findings[]`（严重度、文件、行号、置信度、建议），Dashboard 直接按 `CRITICAL / HIGH / MEDIUM / LOW` 卡片呈现。
 - **跨对话分群、折叠手风琴与完成红点浮出**：离线只读解析 Antigravity 本地会话元数据（`conversation_summaries.db`、`annotations` 与 Subagent/Swarm 记录），自动对齐**真实主对话标题**与来源身份。全局总览按主对话分成**可折叠分组卡片**，主会话 / `Swarm` / `Subagent` 均配有高辨识度彩色胶囊徽章与子任务缩进；某个已折叠分组里有任务跑完时，会自动**置顶浮出并亮起红点提醒**。
 - **面板内建三栏分屏，直看发起方 AGY 对话**：点击任意主对话或会话上的「对话分屏」按钮，直接在右侧拉开对应主会话 / Subagent / Swarm Worker 的真实对话记录，支持参与者芯片一键切换与复制 `conversation://` 链接——**全程不折叠 Antigravity 宿主侧边栏**。
 - **异步并行编排 + OS 级并发写锁加固**：通过 `waitSeconds: 0` 同时派发最多 3 个并发任务，主对话边做只读分析边用 `codex_wait` 逐个回收；底层采用 Node 24 内置 `node:sqlite`（`BEGIN IMMEDIATE` OS 级锁）保护跨进程准入，保证**同一工作树同时只运行 1 个写任务**（只读审查自由并行，多路同时写传 `worktree: true`），并通过三态进程身份校验与活跃 owner 单写者取消机制防止 PID 复用误杀与双写。
@@ -78,8 +79,10 @@ node scripts/codex-ctl.mjs doctor
   > “帮我让 Codex 在这个项目里写一个带单测的限流模块，写完你跑一遍测试帮我把关。”
 - **不满意直接同会话返工**
   > “刚才那个实现漏了超时重试，让 Codex 在原会话里直接补上。”
-- **请 Codex 当独立审查员（只读不改文件，主控逐条裁决）**
-  > “让 Codex 用只读模式把咱们刚改的几个文件审一遍，你核对源码后按采纳 / 调整采纳 / 驳回给我结论。”
+- **请 Codex 当独立审查员（原生只读审查，主控逐条裁决）**
+  > “用 `codex_review` 审一下当前未提交改动（或对比 `main` 分支），重点检查并发锁与鉴权边界，你核对源码后按采纳 / 调整采纳 / 驳回给我结论。”
+- **从高缓存会话原地分叉做 A/B 方案**
+  > “保留刚才那个 Codex 会话，用 `fork: true` + `worktree: true` 分叉出一个独立分支试试方案 B。”
 - **多任务异步并行编排**
   > “让 Codex 在当前工作区实现限流器、同时只读审查日志模块，再开一个独立 worktree 重构配置加载，你边整理验收清单边逐个回收把关。”
 - **随时打开右侧监督台**
@@ -116,7 +119,7 @@ node scripts/codex-ctl.mjs doctor
 
 ```text
 Antigravity 主对话 / Subagents                原生 /swarm Workers
-        │ (stdio JSON-RPC 2.0 · 8 MCP 工具)           │ (run_command CLI 通道)
+        │ (stdio JSON-RPC 2.0 · 9 MCP 工具)           │ (run_command CLI 通道)
         ▼                                             ▼
 scripts/mcp-server.mjs                       scripts/codex-ctl.mjs
         └──────────────► scripts/lib-codex-native.mjs ◄──────────────┘
@@ -134,16 +137,17 @@ scripts/mcp-server.mjs                       scripts/codex-ctl.mjs
      (宿主鉴权 / 独立诊断锁 / /api/agy-conversation / SHA-256 热重载)
 ```
 
-### MCP 工具一览（8 工具）
+### MCP 工具一览（9 工具）
 
 | 工具名 | Annotations | 作用 |
 | :--- | :--- | :--- |
-| `codex_run` | `destructiveHint: true`, `openWorldHint: true` | 环境预检与 OS 级跨进程准入检查后启动新 Codex 会话（只读显式传 `sandbox: "read-only"`，并行写传 `worktree: true`）；支持可选 `waitSeconds`（不传同步、`0` 立即返回 `jobId` 后台执行、`1..120` 超时转后台），异步前置快照不阻塞事件循环，两路诚实归属 `filesChanged` 与 `unattributedChanges` |
-| `codex_resume` | `destructiveHint: true`, `openWorldHint: true` | 经同一准入路径、零前缀覆盖续跑已有 `sessionId`（绝不重传 `-C`/`-s`/`sandbox_mode`，默认不覆盖 `model`/`effort`），支持 `waitSeconds` 异步执行、精确单轮用量差值与两路改动归属 |
-| `codex_wait` | `readOnlyHint: true`, `idempotentHint: true` | 按 `jobIds` 批量查询或阻塞等待任务（`mode: "any" \| "all"`，`waitSeconds: 0..120`），返回终态完整结果或运行中快照；读取不消耗结果，超时或客户端取消绝不终止后台任务 |
+| `codex_run` | `destructiveHint: true`, `openWorldHint: true` | 环境预检与 OS 级跨进程准入检查后启动新 Codex 会话（只读传 `sandbox: "read-only"`，并行写传 `worktree: true`，附带截图传 `images`，一次性免落盘传 `ephemeral: true`）；支持可选 `waitSeconds`（`0..120`），异步前置快照不阻塞事件循环，两路诚实归属 `filesChanged` 与 `unattributedChanges` |
+| `codex_resume` | `destructiveHint: true`, `openWorldHint: true` | 经同一准入路径、零前缀覆盖续跑已有 `sessionId`（绝不重传 `-C`/`-s`，默认不覆盖 `model`/`effort`）；传 `fork: true` 时执行 `codex exec fork` 从暖缓存分叉新子会话（支持 `worktree`/`title`/`ephemeral`）；支持 `images` 与 `waitSeconds` |
+| `codex_review` | `readOnlyHint: true`, `openWorldHint: true` | 严格只读代码审查（不占工作树写锁，计入 3 槽准入）：支持 `target`（`"uncommitted"` / `{ base }` / `{ commit }`）、`ephemeral` 与 `waitSeconds`；默认直调原生 `codex exec review --json`，传 `focus` 或 `structured: true` 时经 `--output-schema` 输出结构化 `verdict + findings[]` 并在 Dashboard 按严重度渲染 |
+| `codex_wait` | `readOnlyHint: true`, `idempotentHint: true` | 按 `jobIds` 批量查询或阻塞等待任务（`mode: "any" \| "all"`，`waitSeconds: 0..120`），返回终态完整结果（含 `review` / `forkedFromSessionId`）或运行中快照；读取不消耗结果，超时或客户端取消绝不终止后台任务 |
 | `codex_cancel` | `destructiveHint: true`, `idempotentHint: true` | 三态进程身份校验（`dead / matched / mismatched / unverified`）防 PID 复用误杀，活跃 owner 走单写者远程取消协同，确认整树退出后才置 `cancelled` 并释放执行槽与写锁 |
-| `codex_list` | `readOnlyHint: true`, `idempotentHint: true` | 查询当前归属对话或全局活跃 Codex 会话、所有非终态后台 `jobs`（便于跨轮找回）、来源角色、SQLite 状态与 `setupStatus` |
-| `codex_archive` | `idempotentHint: true` | 在准入锁内原子占位维护互斥，拒绝与运行中任务或并发 `resume` 冲突（`ERR_SESSION_HAS_ACTIVE_JOB` / `ERR_SESSION_BUSY`），调用原生 `codex archive` 归档并从活跃面板隐藏 |
+| `codex_list` | `readOnlyHint: true`, `idempotentHint: true` | 查询当前归属对话或全局活跃 Codex 会话、`latestResumable` 最近可续跑提示、`archivedSessions` 可恢复列表、所有非终态后台 `jobs`、来源角色、SQLite 状态与 `setupStatus` |
+| `codex_archive` | `idempotentHint: true` | 在准入锁内原子占位维护互斥，调用原生 `codex archive` 归档隐藏；传 `unarchive: true` 时调用 `codex unarchive` 恢复归档会话（已删除会话拒返 `ERR_SESSION_DELETED`） |
 | `codex_delete` | `destructiveHint: true`, `idempotentHint: true` | 与 `codex_archive` 共用原子维护互斥，调用原生 `codex delete --force` 永久删除；原生失败/超时/取消时保留本地绑定，成功后写持久防复活墓碑 |
 | `codex_doctor` | `readOnlyHint: true`, `idempotentHint: true` | 严格只读体检 Node、`node:sqlite`、无头 `codex-cli` 启动耗时、固定枚举认证态与目录权限（零探测文件落盘） |
 
@@ -169,24 +173,24 @@ codex-hub/
 │   ├── dashboard-split-agy.png    # README 内置三栏 AGY 对话分屏与折叠分组实拍图
 │   └── dashboard-diff.png         # README 产出文件 Git Diff 预览图
 ├── rules/AGENTS.md                # 精简全局调度规范（8 条核心规则，含参谋裁决、代位实测与异步并行调度）
-├── skills/codex-hub/SKILL.md      # <100 行纯 LLM 工具契约（8 工具、异步示例与 /swarm CLI 通道）
+├── skills/codex-hub/SKILL.md      # <100 行纯 LLM 工具契约（9 工具、原生审查/分叉与 /swarm CLI 通道）
 ├── scripts/
-│   ├── lib-codex-native.mjs       # 原生 SQLite 读取、本地 AGY 元数据解析、OS 准入锁与异步调度内核
-│   ├── mcp-server.mjs             # 零依赖 stdio MCP Server（8 工具）
-│   ├── codex-ctl.mjs              # CLI 诊断、会话管理与 /swarm worker 调度脚本
+│   ├── lib-codex-native.mjs       # 原生 SQLite 读取、本地 AGY 元数据解析、OS 准入锁与异步/审查/分叉调度内核
+│   ├── mcp-server.mjs             # 零依赖 stdio MCP Server（9 工具）
+│   ├── codex-ctl.mjs              # CLI 诊断、会话管理（含 review/fork/unarchive）与 /swarm worker 调度脚本
 │   └── sync-to-agy.mjs            # Manifest 作用域安全同步安装器
 ├── sidecars/dashboard/
 │   ├── sidecar.json               # 官方 Aux Pane Sidecar 清单
 │   ├── main.mjs                   # 本地 HTTP API、鉴权门禁与 SHA-256 热重载
-│   └── index.html                 # 零 CDN 单文件面板（可折叠分组、三栏对话分屏、Diff 抽屉与首启引导）
+│   └── index.html                 # 零 CDN 单文件面板（可折叠分组、三栏对话分屏、审查 findings、归档恢复与 Diff 抽屉）
 └── tests/
-    └── verify.mjs                 # 37 项默认离线隔离回归、安全边界与故障注入测试套件
+    └── verify.mjs                 # 38 项默认离线隔离回归、安全边界、故障注入与 v0.2 特性测试套件
 ```
 
 ### 验证与开发命令
 
 ```powershell
-# 默认离线隔离验收（37 项检查，含对抗性故障注入，0 Token 消耗、不触碰真实 ~/.codex）
+# 默认离线隔离验收（38 项检查，含对抗性故障注入与 v0.2 特性，0 Token 消耗、不触碰真实 ~/.codex）
 node tests/verify.mjs
 
 # 显式运行真实双轮 Codex E2E 验收（会调用真实 Codex CLI 并消耗模型额度）

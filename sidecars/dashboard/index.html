@@ -1777,6 +1777,224 @@
       color: var(--ch-muted);
     }
 
+    /* v0.2: Structured Review Findings & Archived Restore Drawer */
+    .review-box {
+      margin-top: 8px;
+      border: 1px solid var(--ch-line);
+      border-radius: var(--r-md);
+      background: var(--ch-bg);
+      overflow: hidden;
+    }
+
+    .review-hdr {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--ch-line);
+      background: var(--ch-well);
+      font-size: 11.5px;
+    }
+
+    .review-verdict {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+
+    .review-verdict.is-approve {
+      color: var(--ch-ok);
+      background: color-mix(in srgb, var(--ch-ok) 14%, transparent);
+    }
+
+    .review-verdict.is-warn {
+      color: var(--ch-warn);
+      background: color-mix(in srgb, var(--ch-warn) 15%, transparent);
+    }
+
+    .review-summary {
+      padding: 8px 10px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--ch-fg-2);
+    }
+
+    .finding-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 0 10px 10px;
+    }
+
+    .finding-card {
+      padding: 8px 10px;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--ch-line);
+      background: var(--ch-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .finding-top {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    .sev-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-family: var(--font-code);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+
+    .sev-pill.s-critical {
+      color: var(--ch-danger);
+      background: color-mix(in srgb, var(--ch-danger) 15%, transparent);
+    }
+
+    .sev-pill.s-high {
+      color: var(--ch-orange);
+      background: color-mix(in srgb, var(--ch-orange) 15%, transparent);
+    }
+
+    .sev-pill.s-medium {
+      color: var(--ch-warn);
+      background: color-mix(in srgb, var(--ch-warn) 15%, transparent);
+    }
+
+    .sev-pill.s-low {
+      color: var(--ch-accent);
+      background: color-mix(in srgb, var(--ch-accent) 13%, transparent);
+    }
+
+    .finding-title {
+      font-weight: 600;
+      color: var(--ch-fg);
+    }
+
+    .finding-loc {
+      font-family: var(--font-code);
+      font-size: 10.5px;
+      color: var(--ch-muted);
+    }
+
+    .finding-conf {
+      margin-left: auto;
+      font-family: var(--font-code);
+      font-size: 10px;
+      color: var(--ch-faint);
+    }
+
+    .finding-body {
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ch-fg-2);
+    }
+
+    .finding-rec {
+      margin-top: 2px;
+      padding: 5px 8px;
+      border-radius: var(--r-sm);
+      background: var(--ch-well);
+      font-size: 11.5px;
+      color: var(--ch-fg-2);
+    }
+
+    .review-steps {
+      margin: 0;
+      padding: 0 10px 10px 24px;
+      font-size: 11.5px;
+      color: var(--ch-muted);
+      line-height: 1.5;
+    }
+
+    .archived-drawer {
+      margin-top: 10px;
+      border: 1px dashed var(--ch-line);
+      border-radius: var(--r-md);
+      background: var(--ch-well);
+      overflow: hidden;
+    }
+
+    .archived-toggle {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 10px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ch-muted);
+      text-align: left;
+    }
+
+    .archived-toggle:hover { color: var(--ch-fg); }
+
+    .archived-toggle .group-chev {
+      transition: transform 120ms ease;
+    }
+
+    .archived-drawer.is-open .archived-toggle .group-chev {
+      transform: rotate(90deg);
+    }
+
+    .archived-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 0 8px 8px;
+    }
+
+    .archived-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: var(--r-sm);
+      background: var(--ch-bg);
+      border: 1px solid var(--ch-line);
+      min-width: 0;
+    }
+
+    .archived-meta {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .archived-title {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ch-fg-2);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .archived-sub {
+      font-size: 10.5px;
+      color: var(--ch-faint);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     .dcache-track {
       grid-column: 1 / -1;
       height: 4px;
@@ -2950,6 +3168,7 @@
         pendingDeleteId: '',
         deleteConfirmTimer: null,
         actionBusy: false,
+        archivedOpen: false,
         cancellingJobIds: new Set(),
         onboardingKey: '',          // 'hidden' | 'CODEX_CLI_MISSING' | 'CODEX_AUTH_REQUIRED'
         onboardingBusy: false,
@@ -4311,13 +4530,50 @@
         }
 
         // Panel 2: Global Overview (strictly AGY conversations with >= 1 alive session + async jobs)
+        var archivedList = Array.isArray(state.archivedSessions) ? state.archivedSessions : [];
+        var archivedDrawerHtml = '';
+        if (archivedList.length > 0) {
+          var isArchOpen = Boolean(app.archivedOpen);
+          archivedDrawerHtml =
+            '<section id="archived-sessions-drawer" class="archived-drawer' + (isArchOpen ? ' is-open' : '') + '" aria-label="已归档 Codex 会话">' +
+              '<button type="button" class="archived-toggle" data-toggle-archived aria-expanded="' + (isArchOpen ? 'true' : 'false') + '">' +
+                icon('chevron-right', 'group-chev') +
+                icon('archive') +
+                '<span>已归档会话（' + archivedList.length + '）</span>' +
+              '</button>' +
+              (isArchOpen
+                ? '<div class="archived-list">' +
+                    archivedList.map(function (a) {
+                      var aSid = String((a && a.sessionId) || '');
+                      if (!aSid) return '';
+                      var aTitle = String((a && a.title) || aSid);
+                      var aConv = String((a && a.agyConversationTitle) || '').trim();
+                      var aSub = [aConv, formatRelTime(a.updatedAt), a.turnCount ? (a.turnCount + ' 轮') : '']
+                        .filter(Boolean)
+                        .join(' · ');
+                      return (
+                        '<div class="archived-row" data-archived-session="' + escAttr(aSid) + '">' +
+                          '<div class="archived-meta">' +
+                            '<span class="archived-title" title="' + escAttr(aTitle) + '">' + escHtml(aTitle) + '</span>' +
+                            (aSub ? '<span class="archived-sub">' + escHtml(aSub) + '</span>' : '') +
+                          '</div>' +
+                          '<button type="button" class="btn btn-sm" data-action="unarchive" data-session-id="' + escAttr(aSid) + '"' + (app.actionBusy ? ' disabled' : '') + ' title="恢复该归档会话至活跃列表">恢复</button>' +
+                        '</div>'
+                      );
+                    }).join('') +
+                  '</div>'
+                : '') +
+            '</section>';
+        }
+
         var overviewJobsHtml = renderJobsSectionHtml(allJobs, 'overview', nonEmptyGroups.length > 0);
         if (nonEmptyGroups.length === 0 && allJobs.length === 0) {
-          elPanelOverview.innerHTML = renderEmptyHtml(
-            'layers',
-            '暂无活跃 Codex 会话',
-            '已归档与已删除的会话不会显示。发起新的 codex_run 任务后，会按 Antigravity 对话自动分组。'
-          );
+          elPanelOverview.innerHTML =
+            renderEmptyHtml(
+              'layers',
+              '暂无活跃 Codex 会话',
+              '已归档与已删除的会话不会显示。发起新的 codex_run / codex_review 任务后，会按 Antigravity 对话自动分组。'
+            ) + archivedDrawerHtml;
         } else {
           var runningCount = state.stats && Number.isFinite(Number(state.stats.runningCount))
             ? Number(state.stats.runningCount)
@@ -4468,8 +4724,57 @@
             );
           }).join('');
 
-          elPanelOverview.innerHTML = summaryHtml + overviewJobsHtml + groupsHtml;
+          elPanelOverview.innerHTML = summaryHtml + overviewJobsHtml + groupsHtml + archivedDrawerHtml;
         }
+      }
+
+      function renderReviewFindingsHtml(review) {
+        if (!review || typeof review !== 'object') return '';
+        var isApprove = review.verdict === 'approve';
+        var findings = Array.isArray(review.findings) ? review.findings : [];
+        var steps = Array.isArray(review.next_steps) ? review.next_steps : [];
+        var findingsHtml = findings.length > 0
+          ? '<div class="finding-list">' +
+              findings.map(function (f) {
+                var sev = String((f && f.severity) || 'medium').toLowerCase();
+                if (sev !== 'critical' && sev !== 'high' && sev !== 'medium' && sev !== 'low') sev = 'medium';
+                var loc = f.file
+                  ? (f.file + (f.line_start ? (':' + f.line_start + (f.line_end && f.line_end > f.line_start ? ('-' + f.line_end) : '')) : ''))
+                  : '';
+                var confPct = typeof f.confidence === 'number' && Number.isFinite(f.confidence)
+                  ? Math.round(f.confidence * 100) + '%'
+                  : '';
+                return (
+                  '<article class="finding-card" data-finding-severity="' + escAttr(sev) + '">' +
+                    '<div class="finding-top">' +
+                      '<span class="sev-pill s-' + escAttr(sev) + '">' + escHtml(sev) + '</span>' +
+                      '<span class="finding-title">' + escHtml(f.title || '审查发现') + '</span>' +
+                      (confPct ? '<span class="finding-conf" title="模型置信度">置信度 ' + escHtml(confPct) + '</span>' : '') +
+                    '</div>' +
+                    (loc ? '<div class="finding-loc">' + escHtml(loc) + '</div>' : '') +
+                    (f.body ? '<div class="finding-body">' + escHtml(f.body) + '</div>' : '') +
+                    (f.recommendation ? '<div class="finding-rec"><b>建议：</b>' + escHtml(f.recommendation) + '</div>' : '') +
+                  '</article>'
+                );
+              }).join('') +
+            '</div>'
+          : '<div class="review-summary">未发现阻塞或高风险问题。</div>';
+        var stepsHtml = steps.length > 0
+          ? '<ul class="review-steps">' + steps.map(function (st) { return '<li>' + escHtml(st) + '</li>'; }).join('') + '</ul>'
+          : '';
+        return (
+          '<section class="review-box" aria-label="结构化代码审查结论">' +
+            '<div class="review-hdr">' +
+              '<span class="review-verdict ' + (isApprove ? 'is-approve' : 'is-warn') + '">' +
+                (isApprove ? '✓ 审查通过' : '! 需要关注') +
+              '</span>' +
+              '<span>发现 <b>' + findings.length + '</b> 项</span>' +
+            '</div>' +
+            (review.summary ? '<div class="review-summary">' + escHtml(review.summary) + '</div>' : '') +
+            findingsHtml +
+            stepsHtml +
+          '</section>'
+        );
       }
 
       function renderTurnHtml(turn, idx) {
@@ -4585,6 +4890,11 @@
           ? renderMarkdown(replyText)
           : escHtml(turn.exitCode == null ? '等待 Codex 完成响应…' : '（无最终输出文本）');
 
+        var reviewBlockHtml = turn.review ? renderReviewFindingsHtml(turn.review) : '';
+        var imgTagHtml = turn.imagesCount > 0
+          ? '<span class="tl-mode" title="附带图片数量">图×' + escHtml(turn.imagesCount) + '</span>'
+          : '';
+
         return (
           '<li class="tl-item ' + stateCls + '">' +
             '<span class="tl-node" aria-hidden="true">' + nodeHtml + '</span>' +
@@ -4592,6 +4902,7 @@
               '<div class="tl-head">' +
                 '<span class="tl-idx">#' + escHtml(turnIndex) + '</span>' +
                 '<span class="tl-mode">' + escHtml(mode) + '</span>' +
+                imgTagHtml +
                 exitHtml +
                 (when ? '<span class="tl-when">' + escHtml(when) + '</span>' : '') +
               '</div>' +
@@ -4604,10 +4915,12 @@
                 '</div>' +
                 '<div class="' + promptCls + '">' + promptBody + '</div>' +
               '</div>' +
-              '<div class="msg msg-reply">' +
-                '<div class="msg-label"><span>Codex 回复</span></div>' +
-                '<div class="' + replyCls + '">' + replyBody + '</div>' +
-              '</div>' +
+              (reviewBlockHtml
+                ? reviewBlockHtml
+                : '<div class="msg msg-reply">' +
+                    '<div class="msg-label"><span>Codex 回复</span></div>' +
+                    '<div class="' + replyCls + '">' + replyBody + '</div>' +
+                  '</div>') +
               usageHtml +
               filesHtml +
             '</div>' +
@@ -5373,6 +5686,13 @@
             '<span class="dm-item" title="沙箱模式">' + icon(norm.sandbox === 'read-only' ? 'lock' : 'shield') + escHtml(norm.sandbox) + '</span>'
           );
         }
+        if (d.forkedFromSessionId) {
+          metaItems.push(
+            '<span class="dm-item" title="' + escAttr('分叉自父会话：' + d.forkedFromSessionId) + '">' +
+              icon('git-branch') + '分叉自 ' + escHtml(shortId(d.forkedFromSessionId)) +
+            '</span>'
+          );
+        }
 
         var pathItems = [];
         if (norm.agyConversationTitle) {
@@ -5821,6 +6141,13 @@
             }
             closeDetail();
             showToast(action === 'archive' ? '已归档并同步至 ~/.codex' : '已永久删除会话');
+          } else if (action === 'unarchive') {
+            if (json.state) {
+              app.state = json.state;
+              app.lastStateSig = JSON.stringify(json.state);
+            }
+            renderPrimaryLists();
+            showToast('已恢复归档会话');
           } else if (action === 'reveal-file') {
             showToast('已在文件管理器中定位');
           }
@@ -5968,6 +6295,12 @@
           return;
         }
 
+        if (target.closest('[data-toggle-archived]')) {
+          app.archivedOpen = !app.archivedOpen;
+          renderPrimaryLists();
+          return;
+        }
+
         var clearNotifBtn = target.closest('[data-clear-group-notif]');
         if (clearNotifBtn) {
           var ngid = clearNotifBtn.getAttribute('data-clear-group-notif');
@@ -6072,6 +6405,8 @@
           var actSid = actionBtn.getAttribute('data-session-id');
           if (act === 'archive') {
             performSessionAction('archive', actSid);
+          } else if (act === 'unarchive') {
+            performSessionAction('unarchive', actSid);
           } else if (act === 'delete') {
             if (app.pendingDeleteId === actSid) {
               clearPendingDelete();

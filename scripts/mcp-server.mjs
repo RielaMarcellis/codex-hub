@@ -12,15 +12,19 @@ import {
   cancelCodexJob,
   deleteCodexSession,
   dispatchCodexResume,
+  dispatchCodexReview,
   dispatchCodexRun,
   getActiveDashboardState,
   getActiveProcessCount,
   listActiveJobs,
   reconcileActiveJobs,
   runCodexDoctor,
+  unarchiveCodexSession,
+  validateArchiveParams,
   validateCancelParams,
   validateListParams,
   validateResumeParams,
+  validateReviewParams,
   validateRunParams,
   validateSessionIdOnlyParams,
   validateWaitParams,
@@ -30,7 +34,7 @@ import {
 
 const SERVER_INFO = {
   name: 'codex-hub',
-  version: '0.1.0',
+  version: '0.2.0',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -98,6 +102,17 @@ const TOOLS = [
           default: false,
           description: 'Run inside a new managed Git worktree (Git repos only). Must be boolean.',
         },
+        images: {
+          type: 'array',
+          maxItems: 8,
+          items: { type: 'string' },
+          description: 'Optional absolute paths to local image files (.png/.jpg/.webp/.gif) to attach via -i.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'Run without persisting session files or Codex Hub bindings (for disposable one-shot checks).',
+        },
         timeoutMs: {
           type: 'integer',
           minimum: MIN_TIMEOUT_MS,
@@ -117,7 +132,7 @@ const TOOLS = [
   {
     name: 'codex_resume',
     description:
-      'Resume an existing native Codex session by sessionId without overriding -C or -s, preserving prefix consistency for server-side Prompt Cache hits. Supports optional waitSeconds (0..120) for async background execution. Omit model/effort unless explicitly needed.',
+      'Resume an existing native Codex session by sessionId without overriding -C or -s, preserving prefix consistency for server-side Prompt Cache hits. Pass fork: true to branch a new child session from the warm parent cache without mutating the parent. Supports images and optional waitSeconds (0..120).',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -135,7 +150,7 @@ const TOOLS = [
         },
         prompt: {
           type: 'string',
-          description: 'Follow-up prompt or fix instructions.',
+          description: 'Follow-up prompt, fix instructions, or fork branch prompt.',
         },
         model: {
           type: 'string',
@@ -145,6 +160,31 @@ const TOOLS = [
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh'],
           description: 'Optional reasoning effort override. Omit to keep prefix consistency.',
+        },
+        images: {
+          type: 'array',
+          maxItems: 8,
+          items: { type: 'string' },
+          description: 'Optional absolute paths to local image files to attach via -i.',
+        },
+        fork: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, runs `codex exec fork` to branch a new child session from sessionId without mutating the parent.',
+        },
+        title: {
+          type: 'string',
+          description: 'Optional title for the forked child session (only valid when fork: true).',
+        },
+        worktree: {
+          type: 'boolean',
+          default: false,
+          description: 'Run the forked session in an isolated Git worktree (only valid when fork: true).',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'Do not persist the forked session to disk/bindings (only valid when fork: true).',
         },
         timeoutMs: {
           type: 'integer',
@@ -158,6 +198,95 @@ const TOOLS = [
           minimum: MIN_WAIT_SECONDS,
           maximum: MAX_WAIT_SECONDS,
           description: `Optional async wait time in seconds (${MIN_WAIT_SECONDS}..${MAX_WAIT_SECONDS}). Omit for synchronous execution; 0 returns immediately after admission; 1..${MAX_WAIT_SECONDS} waits up to N seconds before returning running status while the job continues in the background.`,
+        },
+      },
+    },
+  },
+  {
+    name: 'codex_review',
+    description:
+      'Run a strictly read-only code review on a Git repository without blocking worktree write locks (counts toward the 3-slot cap). Uses native `codex exec review` for standard uncommitted/base/commit diffs, or structured adversarial JSON output (`verdict`, `summary`, `findings[]`, `next_steps[]`) when `focus` or `structured: true` is set. Supports optional `ephemeral: true` and async `waitSeconds`.',
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['cwd'],
+      properties: {
+        cwd: {
+          type: 'string',
+          description: 'Absolute path to the target Git repository directory.',
+        },
+        target: {
+          description:
+            'Review target: "uncommitted" (default), { "base": "<branch>" }, or { "commit": "<sha>" }.',
+          oneOf: [
+            { type: 'string', enum: ['uncommitted'] },
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['base'],
+              properties: { base: { type: 'string' } },
+            },
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['commit'],
+              properties: { commit: { type: 'string' } },
+            },
+          ],
+        },
+        focus: {
+          type: 'string',
+          description: 'Optional adversarial/targeted review instructions (automatically enables structured JSON findings).',
+        },
+        structured: {
+          type: 'boolean',
+          description:
+            'When true (or when focus is set), emits strict schema-validated JSON findings (verdict, summary, findings[], next_steps[]). Default: false unless focus is provided.',
+        },
+        title: {
+          type: 'string',
+          description: 'Optional short human-readable review title shown in the dashboard.',
+        },
+        ephemeral: {
+          type: 'boolean',
+          default: false,
+          description: 'Run review without persisting session files or bindings.',
+        },
+        agyConversationId: {
+          type: 'string',
+          description: 'Current Antigravity Conversation ID to bind this review session.',
+        },
+        agyConversationTitle: {
+          type: 'string',
+          description: 'Optional Antigravity conversation title override.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional Codex model override.',
+        },
+        effort: {
+          type: 'string',
+          enum: ['low', 'medium', 'high', 'xhigh'],
+          description: 'Optional reasoning effort override.',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: MIN_TIMEOUT_MS,
+          maximum: MAX_TIMEOUT_MS,
+          default: DEFAULT_TIMEOUT_MS,
+          description: `Execution timeout in milliseconds (${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS}, default: ${DEFAULT_TIMEOUT_MS}).`,
+        },
+        waitSeconds: {
+          type: 'integer',
+          minimum: MIN_WAIT_SECONDS,
+          maximum: MAX_WAIT_SECONDS,
+          description: `Optional async wait time in seconds (${MIN_WAIT_SECONDS}..${MAX_WAIT_SECONDS}). Omit for synchronous execution; 0 returns immediately after admission.`,
         },
       },
     },
@@ -251,7 +380,7 @@ const TOOLS = [
   {
     name: 'codex_archive',
     description:
-      'Archive a completed Codex session using native `codex archive <sessionId>` and immediately hide it from active Codex Hub dashboard views.',
+      'Archive a completed Codex session using native `codex archive <sessionId>` (or restore it with `unarchive: true` via `codex unarchive <sessionId>`).',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -265,7 +394,12 @@ const TOOLS = [
       properties: {
         sessionId: {
           type: 'string',
-          description: 'Codex session UUID to archive.',
+          description: 'Codex session UUID to archive or unarchive.',
+        },
+        unarchive: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, restores a previously archived session via `codex unarchive`.',
         },
       },
     },
@@ -430,6 +564,15 @@ async function handleToolCall(name, args = {}, signal) {
       );
       return formatToolResult(res);
     }
+    case 'codex_review': {
+      const validated = validateReviewParams(args, { allowSignal: false });
+      const res = await dispatchCodexReview(
+        validated.waitSeconds !== undefined
+          ? { ...validated, waitSignal: signal }
+          : { ...validated, signal },
+      );
+      return formatToolResult(res);
+    }
     case 'codex_wait': {
       const validated = validateWaitParams(args, { allowSignal: false });
       const res = await waitCodexJobs({ ...validated, signal });
@@ -456,6 +599,8 @@ async function handleToolCall(name, args = {}, signal) {
           stale: state.stale,
           sqliteStatus: state.sqliteStatus,
           currentSessions: state.currentSessions,
+          latestResumable: state.latestResumable || null,
+          archivedSessions: state.archivedSessions || [],
           jobs,
           stats: state.stats,
           codexStatus: state.codexStatus,
@@ -464,8 +609,10 @@ async function handleToolCall(name, args = {}, signal) {
       return formatToolResult({ ok: true, ...state, jobs });
     }
     case 'codex_archive': {
-      const { sessionId } = validateSessionIdOnlyParams(args, 'codex_archive');
-      const res = await archiveCodexSession(sessionId, { signal });
+      const { sessionId, unarchive } = validateArchiveParams(args);
+      const res = unarchive
+        ? await unarchiveCodexSession(sessionId, { signal })
+        : await archiveCodexSession(sessionId, { signal });
       return formatToolResult(res);
     }
     case 'codex_delete': {
