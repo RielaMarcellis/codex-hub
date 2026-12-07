@@ -19,7 +19,7 @@
 - **面板内建三栏分屏，直看发起方 AGY 对话**：点击任意主对话或会话上的「对话分屏」按钮，直接在右侧拉开对应主会话 / Subagent / Swarm Worker 的真实对话记录，支持参与者芯片一键切换与复制 `conversation://` 链接——**全程不折叠 Antigravity 宿主侧边栏**。
 - **异步并行编排 + OS 级并发写锁加固**：通过 `waitSeconds: 0` 同时派发最多 3 个并发任务，主对话边做只读分析边用 `codex_wait` 逐个回收；底层采用 Node 24 内置 `node:sqlite`（`BEGIN IMMEDIATE` OS 级锁）保护跨进程准入，保证**同一工作树同时只运行 1 个写任务**（只读审查自由并行，多路同时写传 `worktree: true`），并通过三态进程身份校验与活跃 owner 单写者取消机制防止 PID 复用误杀与双写。
 - **内置平级协作与参谋裁决纪律**：通过精简的 [rules/AGENTS.md](rules/AGENTS.md)（8 条核心规则）把 Codex 明确为**平级参谋与信息来源**而非上级批示——收到审查或建议后先对照源码与真实运行环境验真，再按「采纳 / 调整采纳 / 附理由驳回」逐条拍板，严禁盲从刷分改坏真机主链路；沙盒受限时主控代位在真实边界实测验收。
-- **原生 `/swarm` 蜂群互通 + 极简监工台**：主对话与 Subagent 走 8 工具 stdio MCP，原生 `/swarm` worker 无法直连插件 MCP 时自动经 `codex-ctl.mjs` 共用同一套准入锁、作业账本与来源归属；右侧零 CDN 单文件面板自适应明暗主题，支持逐轮问答、**红绿 Git Diff 抽屉**、一键定位文件夹，以及事件改动与快照未归属变动（`unattributedChanges`）诚实分列。
+- **原生 `/swarm` 蜂群互通 + 极简监工台**：主对话与 Subagent 走 9 工具 stdio MCP，原生 `/swarm` worker 无法直连插件 MCP 时自动经 `codex-ctl.mjs` 共用同一套准入锁、作业账本与来源归属；右侧零 CDN 单文件面板自适应明暗主题，支持逐轮问答、**红绿 Git Diff 抽屉**、一键定位文件夹，以及事件改动与快照未归属变动（`unattributedChanges`）诚实分列。
 - **装完即用，已有配置零打扰**：自动扫盘找你本机的 `codex-cli`（连微软商店版 Codex Desktop 内置的无头内核都能直接识别，不会弹桌面大窗口），复用你原有的 `~/.codex` 登录态和 `config.toml`，绝不乱改你的配置。
 
 ---

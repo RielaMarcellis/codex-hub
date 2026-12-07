@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": ["agents-reasoning", "developer-tools"],
+  "tags": [
+    "codex",
+    "codex-cli",
+    "openai",
+    "mcp",
+    "sidecar",
+    "code-review",
+    "multi-agent",
+    "worktree"
+  ],
+  "screenshots": [
+    "assets/dashboard-preview.png",
+    "assets/dashboard-split-agy.png",
+    "assets/dashboard-diff.png"
+  ],
+  "minAntigravityVersion": "2.0.0"
+}

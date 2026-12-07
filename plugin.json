@@ -4,6 +4,11 @@
   "version": "0.2.0",
   "description": "零依赖极速桥接 Antigravity 与本机无头 OpenAI codex-cli：热驻留 9 工具 stdio MCP（含原生 codex_review、会话分叉、图片附件与异步并行调度）、OS 级 SQLite 写锁、三栏内置 AGY 分屏与产出 Diff 追踪。",
   "logo": "assets/logo.svg",
+  "author": {
+    "name": "ScourgeStorm1",
+    "url": "https://github.com/ScourgeStorm1"
+  },
+  "license": "MIT",
   "homepage": "https://github.com/ScourgeStorm1/codex-hub",
   "repository": "https://github.com/ScourgeStorm1/codex-hub",
   "suggestedPrompts": [
