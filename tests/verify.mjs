@@ -1303,7 +1303,19 @@ async function main() {
       fs.symlinkSync(outsideDir, path.join(juncSubDest, 'scripts'), linkType);
       assert.throws(() => syncMod.syncPluginToAntigravity(REPO_ROOT, juncSubDest), /symlink|junction|escapes/i);
 
-      return `closure guard (5 missing files incl. LICENSE+logo.svg -> 0 hash changes), unowned overwrite guard, pendingDeletes, sha256 + verifyManifestBundleReady, symlinks/junctions rejected`;
+      // 3f. Never create `.codex-hub-stage-*` inside plugins parent dir AND auto-clean legacy sibling stage dirs
+      const pluginsMockParent = path.join(tmpBase, 'mock-plugins-root');
+      const legacyStage = path.join(pluginsMockParent, '.codex-hub-stage-61612-1796613915474-22a466ec');
+      fs.mkdirSync(legacyStage, { recursive: true });
+      fs.writeFileSync(path.join(legacyStage, 'plugin.json'), '{"name":"codex-hub"}\n', 'utf8');
+      const cleanDest = path.join(pluginsMockParent, 'codex-hub');
+      const stageCleanRes = syncMod.syncPluginToAntigravity(REPO_ROOT, cleanDest);
+      assert.equal(stageCleanRes.ok, true);
+      assert.equal(fs.existsSync(legacyStage), false, 'Legacy sibling .codex-hub-stage-* shadow dir must be cleaned');
+      const remainingSiblings = fs.readdirSync(pluginsMockParent).filter((n) => n.startsWith('.codex-hub-stage-'));
+      assert.deepEqual(remainingSiblings, [], 'Sync must never leave .codex-hub-stage-* inside plugins parent');
+
+      return `closure guard (5 missing files incl. LICENSE+logo.svg -> 0 hash changes), unowned overwrite guard, pendingDeletes, sha256 + verifyManifestBundleReady, symlinks/junctions rejected & tmpdir-only staging verified`;
     });
 
     // =========================================================================

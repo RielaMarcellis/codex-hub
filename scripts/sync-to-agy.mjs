@@ -313,6 +313,44 @@ function pruneEmptyOwnedParents(destRoot, realDestRoot, relPosixPath) {
   }
 }
 
+// Best-effort cleanup for legacy sibling `.codex-hub-stage-*` directories that older
+// sync versions created inside `~/.gemini/config/plugins/`. Because Antigravity scans
+// `plugins/` alphabetically, a leftover `.codex-hub-stage-*` directory containing
+// `plugin.json` sorts BEFORE `codex-hub` and shadows the real plugin (breaking its icon
+// and MCP server). Never follow symlinks/junctions.
+const LEGACY_STAGE_DIR_RE = /^\.codex-hub-stage-\d+-\d+-[0-9a-f]{6,}$/i;
+
+function cleanupLegacySiblingStageDirs(destParent) {
+  let removed = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(destParent, { withFileTypes: true });
+  } catch {
+    return removed;
+  }
+  for (const ent of entries) {
+    if (!LEGACY_STAGE_DIR_RE.test(ent.name)) continue;
+    const candidate = path.join(destParent, ent.name);
+    const lst = safeLstat(candidate);
+    if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) continue;
+    try {
+      fs.rmSync(candidate, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      removed++;
+    } catch {
+      // If a child directory handle (e.g. sidecars/dashboard) is temporarily locked on Windows,
+      // remove plugin manifest files so Antigravity can NEVER discover it as a shadow plugin.
+      for (const rel of ['plugin.json', 'mcp_config.json', 'skills', 'rules', 'README.md']) {
+        try {
+          fs.rmSync(path.join(candidate, rel), { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return removed;
+}
+
 export function syncPluginToAntigravity(
   srcRoot = DEFAULT_SRC_DIR,
   destRoot = DEFAULT_DEST_DIR,
@@ -378,12 +416,16 @@ export function syncPluginToAntigravity(
     checkAncestor = parent;
   }
 
-  // 5. Stage & verify every file on the same volume BEFORE modifying destRoot
+  // 5. Stage & verify every file in os.tmpdir() (NEVER inside destParent / plugins/!)
+  // Creating a temporary staging directory containing plugin.json inside Antigravity's
+  // watched plugins/ folder risks antivirus/watcher locks leaving a `.codex-hub-stage-*`
+  // shadow plugin that sorts alphabetically before `codex-hub`.
   const destParent = path.dirname(resolvedDest);
   fs.mkdirSync(destParent, { recursive: true });
+  cleanupLegacySiblingStageDirs(destParent);
   const stageDir = path.join(
-    destParent,
-    `.codex-hub-stage-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+    os.tmpdir(),
+    `codex-hub-stage-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
   );
 
   const stagedEntries = [];
@@ -561,7 +603,7 @@ export function syncPluginToAntigravity(
     };
   } finally {
     try {
-      fs.rmSync(stageDir, { recursive: true, force: true });
+      fs.rmSync(stageDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     } catch {
       // ignore
     }
